@@ -1,0 +1,855 @@
+;; The HTTP message data model (RFC 9110) and the vocabulary RFC 9112's
+;; grammar is spelled with.
+;;
+;; This module parses nothing and writes nothing. It holds the types, the
+;; character predicates an RFC grammar is written against, and the defaults a
+;; caller starts from, so that a program which only inspects a message links no
+;; scanner and no serializer.
+;;
+;; Three shapes are deliberately kept apart:
+;;
+;;   - a `Field` is one field line exactly as it arrived, in arrival order.
+;;     Duplicates are kept, because RFC 9110 §5.3 lets a sender combine fields
+;;     into one comma-separated line and RFC 9110 §5.2 lets it split them, so
+;;     only the list is faithful;
+;;   - a `Head` is a start line and the field section, with the framing plan
+;;     RFC 9112 §6 derives from them. It carries no body;
+;;   - a `Body` is the bytes, decoded.
+;;
+;; The split matters for a stream: a caller reads until `parse-head` answers,
+;; learns `consumed` and the plan, reads exactly as much body as the plan asks
+;; for, and only then calls `parse-body`. Nothing is re-scanned.
+
+(take std:prelude Option)
+(take std:string equals byte-at substring from-i64 concat)
+(take std:builder Builder new write-str build)
+
+(export Version Method RequestTarget TargetForm RequestLine StatusLine Field FieldList
+  Request Response Body ChunkedBody BodyPlan Head Message Parsed ParseError
+  ParseErrorKind FieldError Limits version-new version-major version-minor version-text
+  method-name method-equals standard-method is-standard-method target-new target-form
+  target-raw target-form-name request-line-new request-line-method request-line-target
+  request-line-version status-line-new status-line-version status-line-status
+  status-line-reason status-class default-reason field-new field-name-of field-value-of
+  field-name-equals text-equals-insensitive is-ows trim-ows fields-new fields-list
+  fields-len fields-first fields-all fields-equal request-new request-line-of
+  request-fields request-body response-new response-line-of response-fields
+  response-body body-text body-length body-equals chunked-new chunked-chunks
+  chunked-trailers chunked-length chunked-text head-fields head-plan head-is-request
+  head-request-line head-status-line error-new error-kind-of error-message-of
+  error-offset-of error-line-of error-column-of error-is-incomplete limits-default
+  limits-max-start-line limits-max-field-line limits-max-field-count
+  limits-max-head-bytes limits-max-body-bytes limits-max-chunk-size limits-strict-crlf
+  limits-reject-obs-fold empty-strings is-token is-field-name is-field-value is-digit
+  is-hexdigit)
+
+; --- Character classes ---
+;
+; Spelled as byte tests rather than tables because every one of them is a
+; range or a short list, and a reader of the grammar can check it here.
+
+(fn (inline) is-digit ((byte i64)) -> bool
+  (and (>= byte 48) (<= byte 57)))
+
+(fn (inline) is-alpha ((byte i64)) -> bool
+  (or (and (>= byte 65) (<= byte 90)) (and (>= byte 97) (<= byte 122|)
+
+(fn (inline) is-hexdigit ((byte i64)) -> bool
+  (or (is-digit byte)
+      (or (and (>= byte 65) (<= byte 70)) (and (>= byte 97) (<= byte 102|)
+
+; tchar, RFC 9110 §5.6.2: "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" /
+; "-" / "." / "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
+(fn (inline) is-tchar ((byte i64)) -> bool
+  (or (is-digit byte)
+    (or (is-alpha byte)
+      (or (= byte 33)
+        (or (= byte 35)
+          (or (= byte 36)
+            (or (= byte 37)
+              (or (= byte 38)
+                (or (= byte 39)
+                  (or (= byte 42)
+                    (or (= byte 43)
+                      (or (= byte 45)
+                        (or (= byte 46)
+                          (or (= byte 94)
+                            (or (= byte 95)
+                              (or (= byte 96)
+                                  (or (= byte 124) (= byte 126|)
+
+; token = 1*tchar
+(fn is-token ((text &String)) -> bool
+  (let size (len text))
+  (if (= size 0)
+    false
+    (let mut index 0)
+    (let mut token true)
+    (while (< index size)
+      (when (not (is-tchar (byte-at text index)))
+        (set token false)
+        (break))
+      (set index (+ index 1)))
+    token))
+
+; field-name = token
+(fn is-field-name ((text &String)) -> bool
+  (is-token text))
+
+; field-value, RFC 9110 §5.5: field-vchar / SP / HTAB, and nothing else. A CR,
+; an LF, a NUL and DEL are all refused, which is what makes a checked write
+; unable to split a header into two.
+(fn is-field-value ((text &String)) -> bool
+  (let size (len text))
+  (let mut index 0)
+  (let mut value true)
+  (while (< index size)
+    (let byte (byte-at text index))
+    (when (not (or (= byte 32) (= byte 9) (is-field-vchar byte)))
+      (set value false)
+      (break))
+    (set index (+ index 1)))
+  value)
+
+; field-vchar = VCHAR / obs-text, RFC 9110 §5.5. VCHAR is %x21-7E; obs-text is
+; the high half, which is what lets a header carry a Latin-1 byte a sender
+; meant literally.
+(fn (inline) is-field-vchar ((byte i64)) -> bool
+  (or (and (>= byte 33) (<= byte 126)) (>= byte 128)))
+
+(fn (inline) lower-byte ((byte i64)) -> i64
+  (if (and (>= byte 65) (<= byte 90)) (+ byte 32) byte))
+
+(fn (inline) is-ows ((byte i64)) -> bool
+  (or (= byte 32) (= byte 9)))
+
+; OWS, RFC 9110 §5.6.3: SP / HTAB, and only around a field value. Trimming it
+; is what makes `Content-Length: 5` and `Content-Length:5` the same field.
+(fn trim-ows ((text &String)) -> String
+  (let size (len text))
+  (let mut start 0)
+  (while (and (< start size) (is-ows (byte-at text start)))
+    (set start (+ start 1)))
+  (let mut stop size)
+  (while (and (> stop start) (is-ows (byte-at text (- stop 1))))
+    (set stop (- stop 1)))
+  (substring text start stop))
+
+; Case-insensitive text comparison. It is spelled for field names because
+; RFC 9110 §5.1 is where the language needs it, and the transfer codings of
+; RFC 9112 §7 are compared with the same function because they are
+; case-insensitive in exactly the same way.
+(fn text-equals-insensitive ((left &String) (right &String)) -> bool
+  (let size (len left))
+  (if (= size (len right))
+    (do
+      (let mut index 0)
+      (let mut same true)
+      (while (< index size)
+        (when (!= (lower-byte (byte-at left index)) (lower-byte (byte-at right index)))
+          (set same false)
+          (break))
+        (set index (+ index 1)))
+      same)
+    false))
+
+(fn field-name-equals ((left &String) (right &String)) -> bool
+  (text-equals-insensitive left right))
+
+; --- Versions ---
+;
+; HTTP-version = HTTP-name "/" DIGIT "." DIGIT, RFC 9112 §2.3. Exactly one
+; digit on each side: `HTTP/1.10` is not a version this grammar accepts.
+
+(struct Version ((major i64) (minor i64)))
+
+(fn version-new ((major i64) (minor i64)) -> Version
+  (Version :major major :minor minor))
+
+(fn version-major ((version &Version)) -> i64
+  (match version
+    ((Version :major major :minor _) (clone major|)
+
+(fn version-minor ((version &Version)) -> i64
+  (match version
+    ((Version :major _ :minor minor) (clone minor|)
+
+(fn version-text ((version &Version)) -> String
+  (let head (concat &"HTTP/" &(from-i64 (version-major version))))
+  (let dotted (concat &head &"."))
+  (concat &dotted &(from-i64 (version-minor version|)
+
+; --- Methods ---
+;
+; The nine RFC 9110 §9 method names, plus the token form: a method this
+; library has never heard of is still a syntactically valid method, and
+; pretending otherwise would refuse a correct message.
+
+(enum Method
+  Get
+  Head
+  Post
+  Put
+  Delete
+  Connect
+  Options
+  Trace
+  Patch
+  (Other ((name String|)
+
+(fn method-name ((method &Method)) -> String
+  (match method
+    ((Method:Get) "GET")
+    ((Method:Head) "HEAD")
+    ((Method:Post) "POST")
+    ((Method:Put) "PUT")
+    ((Method:Delete) "DELETE")
+    ((Method:Connect) "CONNECT")
+    ((Method:Options) "OPTIONS")
+    ((Method:Trace) "TRACE")
+    ((Method:Patch) "PATCH")
+    ((Method:Other name) (clone name|)
+
+(fn method-equals ((left &Method) (right &Method)) -> bool
+  (equals &(method-name left) &(method-name right)))
+
+; The standard method a token names, or none. Not `method-new`: a caller
+; holding a token and wanting a `Method` is asking this question, and the
+; answer is an `Option` because the token need not be one of the nine.
+(fn standard-method ((name &String)) -> (Option Method)
+  (if (equals name &"GET")
+    (Option:Some (Method:Get))
+    (if (equals name &"HEAD")
+      (Option:Some (Method:Head))
+      (if (equals name &"POST")
+        (Option:Some (Method:Post))
+        (if (equals name &"PUT")
+          (Option:Some (Method:Put))
+          (if (equals name &"DELETE")
+            (Option:Some (Method:Delete))
+            (if (equals name &"CONNECT")
+              (Option:Some (Method:Connect))
+              (if (equals name &"OPTIONS")
+                (Option:Some (Method:Options))
+                (if (equals name &"TRACE")
+                  (Option:Some (Method:Trace))
+                  (if (equals name &"PATCH")
+                    (Option:Some (Method:Patch))
+                    (Option:None|)
+
+(fn is-standard-method ((name &String)) -> bool
+  (match (standard-method name)
+    ((Option:Some _) true)
+    ((Option:None) false)))
+
+; --- Request targets ---
+;
+; RFC 9112 §3.2 names four forms and gives each a meaning a server needs
+; before it can route anything. The raw text is kept beside the form because
+; this library does not parse a URI: the path and the query are the caller's
+; to split, and keeping the original is what makes a round trip lossless.
+
+(enum TargetForm
+  Origin
+  Absolute
+  Authority
+  Asterisk)
+
+(struct RequestTarget ((form TargetForm) (raw String)))
+
+(fn target-new ((form TargetForm) (raw String)) -> RequestTarget
+  (RequestTarget :form form :raw raw))
+
+(fn target-raw ((target &RequestTarget)) -> String
+  (match target
+    ((RequestTarget :form _ :raw raw) (clone raw|)
+
+(fn target-form ((target &RequestTarget)) -> TargetForm
+  (match target
+    ((RequestTarget :form form :raw _) (clone form|)
+
+(fn target-form-name ((target &RequestTarget)) -> String
+  (match (target-form target)
+    ((TargetForm:Origin) "origin")
+    ((TargetForm:Absolute) "absolute")
+    ((TargetForm:Authority) "authority")
+    ((TargetForm:Asterisk) "asterisk")))
+
+; --- Start lines ---
+
+(struct RequestLine ((method Method) (target RequestTarget) (version Version)))
+
+(fn request-line-new ((method Method) (target RequestTarget) (version Version))
+  -> RequestLine
+  (RequestLine :method method :target target :version version))
+
+(fn request-line-method ((line &RequestLine)) -> Method
+  (match line
+    ((RequestLine :method method :target _ :version _) (clone method|)
+
+(fn request-line-target ((line &RequestLine)) -> RequestTarget
+  (match line
+    ((RequestLine :method _ :target target :version _) (clone target|)
+
+(fn request-line-version ((line &RequestLine)) -> Version
+  (match line
+    ((RequestLine :method _ :target _ :version version) (clone version|)
+
+; status-line = HTTP-version SP status-code SP [ reason-phrase ] CRLF.
+; The reason phrase is kept verbatim, including empty: it is obsolete in RFC
+; 9112 §4 but a parser that dropped it could not read a message back out.
+(struct StatusLine ((version Version) (status i64) (reason String)))
+
+(fn status-line-new ((version Version) (status i64) (reason String)) -> StatusLine
+  (StatusLine :version version :status status :reason reason))
+
+(fn status-line-version ((line &StatusLine)) -> Version
+  (match line
+    ((StatusLine :version version :status _ :reason _) (clone version|)
+
+(fn status-line-status ((line &StatusLine)) -> i64
+  (match line
+    ((StatusLine :version _ :status status :reason _) (clone status|)
+
+(fn status-line-reason ((line &StatusLine)) -> String
+  (match line
+    ((StatusLine :version _ :status _ :reason reason) (clone reason|)
+
+; 100, 200, ... 500: the class an integer division names.
+(fn status-class ((status i64)) -> i64
+  (/ status 100))
+
+; The reason phrase RFC 9110 §15 associates with a code, for a caller that has
+; one to send and no phrase of its own. A code this library does not know gets
+; the empty phrase, which the grammar allows.
+(fn default-reason ((status i64)) -> String
+  (match status
+    (100 "Continue")
+    (101 "Switching Protocols")
+    (200 "OK")
+    (201 "Created")
+    (202 "Accepted")
+    (204 "No Content")
+    (206 "Partial Content")
+    (301 "Moved Permanently")
+    (302 "Found")
+    (303 "See Other")
+    (304 "Not Modified")
+    (307 "Temporary Redirect")
+    (308 "Permanent Redirect")
+    (400 "Bad Request")
+    (401 "Unauthorized")
+    (403 "Forbidden")
+    (404 "Not Found")
+    (405 "Method Not Allowed")
+    (406 "Not Acceptable")
+    (408 "Request Timeout")
+    (409 "Conflict")
+    (410 "Gone")
+    (411 "Length Required")
+    (412 "Precondition Failed")
+    (413 "Content Too Large")
+    (414 "URI Too Long")
+    (415 "Unsupported Media Type")
+    (416 "Range Not Satisfiable")
+    (417 "Expectation Failed")
+    (421 "Misdirected Request")
+    (426 "Upgrade Required")
+    (428 "Precondition Required")
+    (429 "Too Many Requests")
+    (431 "Request Header Fields Too Large")
+    (500 "Internal Server Error")
+    (501 "Not Implemented")
+    (502 "Bad Gateway")
+    (503 "Service Unavailable")
+    (504 "Gateway Timeout")
+    (505 "HTTP Version Not Supported")
+    (_ "")))
+
+; --- Fields ---
+
+(struct Field ((name String) (value String)))
+
+(fn field-new ((name String) (value String)) -> Field
+  (Field :name name :value value))
+
+(fn field-name-of ((field &Field)) -> String
+  (match field
+    ((Field :name name :value _) (clone name|)
+
+(fn field-value-of ((field &Field)) -> String
+  (match field
+    ((Field :name _ :value value) (clone value|)
+
+(struct FieldList ((fields (List Field|)
+
+(fn fields-new () -> FieldList
+  (FieldList :fields (list)))
+
+(fn fields-list ((fields &FieldList)) -> (List Field)
+  (match fields
+    ((FieldList :fields entries) (clone entries|)
+
+(fn fields-len ((fields &FieldList)) -> i64
+  (match fields
+    ((FieldList :fields entries) (len entries|)
+
+; The first value of that name, or none. Comparison is case-insensitive
+; because RFC 9110 §5.1 says field names are.
+(fn fields-first ((fields &FieldList) (name &String)) -> (Option String)
+  (match fields
+    ((FieldList :fields entries)
+      (let size (len entries))
+      (let mut index 0)
+      (let mut at -1)
+      (while (< index size)
+        (match (get-ref entries index)
+          ((Field :name held :value _)
+            (when (field-name-equals held name)
+              (set at index)
+              (break))))
+        (set index (+ index 1)))
+      (if (< at 0)
+        (Option:None)
+        (match (get-ref entries at)
+          ((Field :name _ :value value) (Option:Some (clone value|)
+
+; Every value of that name, in arrival order. A caller that needs all of them
+; is a caller combining fields per RFC 9110 §5.2, which is exactly the split
+; the list form preserves.
+(fn fields-all ((fields &FieldList) (name &String)) -> (List String)
+  (match fields
+    ((FieldList :fields entries)
+      (let size (len entries))
+      (let mut collected (empty-strings))
+      (let mut index 0)
+      (while (< index size)
+        (match (get-ref entries index)
+          ((Field :name held :value value)
+            (when (field-name-equals held name)
+              (push &mut collected (clone value)))))
+        (set index (+ index 1)))
+      collected)))
+
+; A typed empty `(List String)`. An empty `(list)` on its own says nothing
+; about its element type, so one element is made and removed, which is the
+; shape the library itself uses for this.
+(fn empty-strings () -> (List String)
+  (let mut items (list ""))
+  (let discarded (remove &mut items 0))
+  items)
+
+; Field sections compare as sequences: same length, same names
+; (case-insensitively), same values. Order matters here because a header
+; section is written in the order it arrived; RFC 9110 §5.3 is why a
+; comparison that reordered it would call two different messages equal.
+(fn fields-equal ((left &FieldList) (right &FieldList)) -> bool
+  (match left
+    ((FieldList :fields left-entries)
+      (match right
+        ((FieldList :fields right-entries)
+          (let size (len left-entries))
+          (if (!= size (len right-entries))
+            false
+            (let mut index 0)
+            (let mut same true)
+            (while (< index size)
+              (when (not
+                      (entry-equal (get-ref left-entries index)
+                        (get-ref right-entries index)))
+                (set same false)
+                (break))
+              (set index (+ index 1)))
+            same|)
+
+(fn entry-equal ((left &Field) (right &Field)) -> bool
+  (match left
+    ((Field :name left-name :value left-value)
+      (match right
+        ((Field :name right-name :value right-value)
+          (and (field-name-equals left-name right-name)
+            (equals left-value right-value|)
+
+; --- Bodies ---
+;
+; The decoded body, not the bytes on the wire. A chunked body keeps its chunks
+; and its trailer section because a caller may want to forward either, and the
+; total is one function away.
+
+(struct ChunkedBody ((chunks (List String)) (trailers FieldList)))
+
+(fn chunked-new ((chunks (List String)) (trailers FieldList)) -> ChunkedBody
+  (ChunkedBody :chunks chunks :trailers trailers))
+
+(fn chunked-chunks ((chunked &ChunkedBody)) -> (List String)
+  (match chunked
+    ((ChunkedBody :chunks chunks :trailers _) (clone chunks|)
+
+(fn chunked-trailers ((chunked &ChunkedBody)) -> FieldList
+  (match chunked
+    ((ChunkedBody :chunks _ :trailers trailers) (clone trailers|)
+
+(fn chunked-length ((chunked &ChunkedBody)) -> i64
+  (match chunked
+    ((ChunkedBody :chunks chunks :trailers _)
+      (let size (len chunks))
+      (let mut index 0)
+      (let mut total 0)
+      (while (< index size)
+        (set total (+ total (len (get-ref chunks index))))
+        (set index (+ index 1)))
+      total)))
+
+(fn chunked-text ((chunked &ChunkedBody)) -> String
+  (match chunked
+    ((ChunkedBody :chunks chunks :trailers _)
+      (let mut out (new))
+      (let size (len chunks))
+      (let mut index 0)
+      (while (< index size)
+        (write-str &mut out (get-ref chunks index))
+        (set index (+ index 1)))
+      (build out|)
+
+(enum Body
+  None
+  (Bytes ((data String)))
+  (Chunked ((chunked ChunkedBody)))
+  (CloseDelimited ((data String|)
+
+(fn body-text ((body &Body)) -> String
+  (match body
+    ((Body:None) "")
+    ((Body:Bytes data) (clone data))
+    ((Body:Chunked chunked) (chunked-text chunked))
+    ((Body:CloseDelimited data) (clone data|)
+
+(fn body-length ((body &Body)) -> i64
+  (match body
+    ((Body:None) 0)
+    ((Body:Bytes data) (len data))
+    ((Body:Chunked chunked) (chunked-length chunked))
+    ((Body:CloseDelimited data) (len data|)
+
+(fn body-equals ((left &Body) (right &Body)) -> bool
+  (match left
+    ((Body:None)
+      (match right
+        ((Body:None) true)
+        (_ false)))
+    ((Body:Bytes left-data)
+      (match right
+        ((Body:Bytes right-data) (equals left-data right-data))
+        (_ false)))
+    ((Body:Chunked left-chunked)
+      (match right
+        ((Body:Chunked right-chunked)
+          (and
+            (chunks-equal &(chunked-chunks left-chunked)
+                          &(chunked-chunks right-chunked))
+            (fields-equal &(chunked-trailers left-chunked)
+                          &(chunked-trailers right-chunked))))
+        (_ false)))
+    ((Body:CloseDelimited left-data)
+      (match right
+        ((Body:CloseDelimited right-data) (equals left-data right-data))
+        (_ false|)
+
+(fn chunks-equal ((left &(List String)) (right &(List String))) -> bool
+  (let size (len left))
+  (if (!= size (len right))
+    false
+    (let mut index 0)
+    (let mut same true)
+    (while (< index size)
+      (when (not (equals (get-ref left index) (get-ref right index)))
+        (set same false)
+        (break))
+      (set index (+ index 1)))
+    same))
+
+; --- Framing plan ---
+;
+; What RFC 9112 §6 says about how much body follows the head. It is separate
+; from the body so that a reader can learn the length before it has the bytes.
+
+(enum BodyPlan
+  NoBody
+  (Fixed ((length i64)))
+  Chunked
+  UntilClose)
+
+; --- Messages ---
+
+(struct Request ((line RequestLine) (fields FieldList) (body Body)))
+
+(fn request-new ((line RequestLine) (fields FieldList) (body Body)) -> Request
+  (Request :line line :fields fields :body body))
+
+(fn request-line-of ((request &Request)) -> RequestLine
+  (match request
+    ((Request :line line :fields _ :body _) (clone line|)
+
+(fn request-fields ((request &Request)) -> FieldList
+  (match request
+    ((Request :line _ :fields fields :body _) (clone fields|)
+
+(fn request-body ((request &Request)) -> Body
+  (match request
+    ((Request :line _ :fields _ :body body) (clone body|)
+
+(struct Response ((line StatusLine) (fields FieldList) (body Body)))
+
+(fn response-new ((line StatusLine) (fields FieldList) (body Body)) -> Response
+  (Response :line line :fields fields :body body))
+
+(fn response-line-of ((response &Response)) -> StatusLine
+  (match response
+    ((Response :line line :fields _ :body _) (clone line|)
+
+(fn response-fields ((response &Response)) -> FieldList
+  (match response
+    ((Response :line _ :fields fields :body _) (clone fields|)
+
+(fn response-body ((response &Response)) -> Body
+  (match response
+    ((Response :line _ :fields _ :body body) (clone body|)
+
+; A head: the start line and the field section of either kind of message, with
+; the plan derived from the fields. This is what a stream waits for.
+(enum Head
+  (RequestHead ((line RequestLine) (fields FieldList) (plan BodyPlan)))
+  (ResponseHead ((line StatusLine) (fields FieldList) (plan BodyPlan|)
+
+(fn head-fields ((head &Head)) -> FieldList
+  (match head
+    ((Head:RequestHead line fields plan) (clone fields))
+    ((Head:ResponseHead line fields plan) (clone fields|)
+
+(fn head-plan ((head &Head)) -> BodyPlan
+  (match head
+    ((Head:RequestHead line fields plan) (clone plan))
+    ((Head:ResponseHead line fields plan) (clone plan|)
+
+(fn head-is-request ((head &Head)) -> bool
+  (match head
+    ((Head:RequestHead line fields plan) true)
+    ((Head:ResponseHead line fields plan) false)))
+
+; The start line of a head. A server that has read a head and not yet a body
+; still has to route on the method and the target, which is why these are here
+; and not only on `Request`. `None` means the head was of the other kind.
+(fn head-request-line ((head &Head)) -> (Option RequestLine)
+  (match head
+    ((Head:RequestHead line fields plan) (Option:Some (clone line)))
+    ((Head:ResponseHead line fields plan) (Option:None|)
+
+(fn head-status-line ((head &Head)) -> (Option StatusLine)
+  (match head
+    ((Head:RequestHead line fields plan) (Option:None))
+    ((Head:ResponseHead line fields plan) (Option:Some (clone line|)
+
+; A whole message, of whichever kind `parse-message` found.
+(enum Message
+  (RequestMessage ((request Request)))
+  (ResponseMessage ((response Response|)
+
+; --- Results with a position ---
+;
+; Every scanner in this package answers with the value and how much of the
+; input it used, so a caller holding a stream can drop the consumed prefix and
+; keep the rest. `Incomplete` is not an error: it is the answer that says
+; "read more", and it is the one a socket loop branches on.
+
+(struct Parsed (T) ((value T) (consumed i64)))
+
+(enum ParseErrorKind
+  Incomplete
+  Syntax
+  InvalidStartLine
+  InvalidVersion
+  InvalidStatus
+  InvalidMethod
+  InvalidTarget
+  InvalidFieldName
+  InvalidFieldValue
+  InvalidContentLength
+  UnsupportedTransferCoding
+  ConflictingFraming
+  LimitExceeded)
+
+; Where parsing stopped, why, and with what. `offset` is a byte offset;
+; `line` and `column` are 1-based and counted in bytes, as `jsonlop` counts
+; them, because HTTP is a byte protocol and a column is a byte position.
+(struct ParseError
+  ((kind ParseErrorKind) (message String) (offset i64) (line i64) (column i64)))
+
+(fn error-new
+  ((kind ParseErrorKind) (message String) (offset i64) (line i64) (column i64))
+  -> ParseError
+  (ParseError :kind kind :message message :offset offset :line line :column column))
+
+(fn error-kind-of ((error &ParseError)) -> ParseErrorKind
+  (match error
+    ((ParseError :kind kind :message _ :offset _ :line _ :column _) (clone kind|)
+
+(fn error-message-of ((error &ParseError)) -> String
+  (match error
+    ((ParseError :kind _ :message message :offset _ :line _ :column _)
+      (clone message|)
+
+(fn error-offset-of ((error &ParseError)) -> i64
+  (match error
+    ((ParseError :kind _ :message _ :offset offset :line _ :column _) (clone offset|)
+
+(fn error-line-of ((error &ParseError)) -> i64
+  (match error
+    ((ParseError :kind _ :message _ :offset _ :line line :column _) (clone line|)
+
+(fn error-column-of ((error &ParseError)) -> i64
+  (match error
+    ((ParseError :kind _ :message _ :offset _ :line _ :column column) (clone column|)
+
+(fn error-is-incomplete ((error &ParseError)) -> bool
+  (match (error-kind-of error)
+    ((ParseErrorKind:Incomplete) true)
+    (_ false)))
+
+; --- Field errors ---
+;
+; What a builder or a checked write refuses. A refused field is reported with
+; its name, so the caller can say which one without printing the value.
+(enum FieldError
+  (InvalidName ((name String)))
+  (InvalidValue ((name String|)
+
+; --- Limits ---
+;
+; RFC 9112 §6.3 and RFC 9110 §5.4 both ask a recipient to bound what it will
+; read; a parser with no ceiling is a denial-of-service waiting for a caller.
+; The defaults are the ones a server of moderate traffic can live with, and
+; every one of them is the caller's to lower.
+;
+; `strict-crlf` refuses a bare LF as a line ending. RFC 9112 §2.2 lets a
+; recipient accept one, so a caller reading traffic from a lenient sender can
+; turn it off; it is on by default, because accepting it is how a message
+; header gets split by a proxy that did not.
+;
+; `reject-obs-fold` refuses the deprecated line folding of RFC 9112 §5.2
+; instead of replacing it with a space. Replacing is what the RFC asks for, so
+; the default is to replace and a caller who would rather refuse can say so.
+(struct Limits
+  ((max-start-line i64)
+    (max-field-line i64)
+    (max-field-count i64)
+    (max-head-bytes i64)
+    (max-body-bytes i64)
+    (max-chunk-size i64)
+    (strict-crlf bool)
+    (reject-obs-fold bool)))
+
+(fn limits-default () -> Limits
+  (Limits :max-start-line 8192
+          :max-field-line 8192
+          :max-field-count 100
+          :max-head-bytes 65536
+          :max-body-bytes 8_388_608
+          :max-chunk-size 1_048_576
+          :strict-crlf true
+          :reject-obs-fold false))
+
+(fn limits-max-start-line ((limits &Limits)) -> i64
+  (match limits
+    ((Limits :max-start-line value
+             :max-field-line _
+             :max-field-count _
+             :max-head-bytes _
+             :max-body-bytes _
+             :max-chunk-size _
+             :strict-crlf _
+             :reject-obs-fold _)
+      (clone value|)
+
+(fn limits-max-field-line ((limits &Limits)) -> i64
+  (match limits
+    ((Limits :max-start-line _
+             :max-field-line value
+             :max-field-count _
+             :max-head-bytes _
+             :max-body-bytes _
+             :max-chunk-size _
+             :strict-crlf _
+             :reject-obs-fold _)
+      (clone value|)
+
+(fn limits-max-field-count ((limits &Limits)) -> i64
+  (match limits
+    ((Limits :max-start-line _
+             :max-field-line _
+             :max-field-count value
+             :max-head-bytes _
+             :max-body-bytes _
+             :max-chunk-size _
+             :strict-crlf _
+             :reject-obs-fold _)
+      (clone value|)
+
+(fn limits-max-head-bytes ((limits &Limits)) -> i64
+  (match limits
+    ((Limits :max-start-line _
+             :max-field-line _
+             :max-field-count _
+             :max-head-bytes value
+             :max-body-bytes _
+             :max-chunk-size _
+             :strict-crlf _
+             :reject-obs-fold _)
+      (clone value|)
+
+(fn limits-max-body-bytes ((limits &Limits)) -> i64
+  (match limits
+    ((Limits :max-start-line _
+             :max-field-line _
+             :max-field-count _
+             :max-head-bytes _
+             :max-body-bytes value
+             :max-chunk-size _
+             :strict-crlf _
+             :reject-obs-fold _)
+      (clone value|)
+
+(fn limits-max-chunk-size ((limits &Limits)) -> i64
+  (match limits
+    ((Limits :max-start-line _
+             :max-field-line _
+             :max-field-count _
+             :max-head-bytes _
+             :max-body-bytes _
+             :max-chunk-size value
+             :strict-crlf _
+             :reject-obs-fold _)
+      (clone value|)
+
+(fn limits-strict-crlf ((limits &Limits)) -> bool
+  (match limits
+    ((Limits :max-start-line _
+             :max-field-line _
+             :max-field-count _
+             :max-head-bytes _
+             :max-body-bytes _
+             :max-chunk-size _
+             :strict-crlf value
+             :reject-obs-fold _)
+      (clone value|)
+
+(fn limits-reject-obs-fold ((limits &Limits)) -> bool
+  (match limits
+    ((Limits :max-start-line _
+             :max-field-line _
+             :max-field-count _
+             :max-head-bytes _
+             :max-body-bytes _
+             :max-chunk-size _
+             :strict-crlf _
+             :reject-obs-fold value)
+      (clone value|)

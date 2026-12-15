@@ -1,0 +1,236 @@
+;; Writing a message back out (RFC 9112 §2.1's message format).
+;;
+;; Two entry points per message kind, deliberately:
+;;
+;;   - `write-request` and `write-response` write what they are given. They are
+;;     for a caller that built the message itself, and they cannot fail;
+;;   - `write-request-checked` and `write-response-checked` first prove that
+;;     every line they are about to write is one a parser could read back. A
+;;     field name that is not a token, a field value carrying a CR, a status
+;;     that is not three digits, a target with a space in it: each is refused
+;;     by name, because those are the shapes a header-injection attack is
+;;     spelled in.
+;;
+;; The split mirrors `jsonlop`'s `stringify` and `stringify-checked` for the
+;; same reason: refusing is the caller's decision to make, and a library that
+;; made it silently would be the one that changed somebody's bytes.
+;;
+;; Chunked writing is here rather than in the parser, and it is the exact
+;; inverse of `decode-chunked`: sizes in lowercase hex, CRLF after each chunk,
+;; the trailer section, and the empty line that ends it. A caller writing a
+;; chunked body is responsible for the `Transfer-Encoding: chunked` field; a
+;; caller writing a body with `Content-Length` should use `Body:Bytes` and let
+;; the length speak for itself.
+
+(take std:prelude Result Option)
+(take std:string byte-at hex-from-u64)
+(take std:builder Builder new write-str write-i64 build)
+(take http:types Request Response Message Field FieldList Body ChunkedBody Version
+  RequestLine StatusLine fields-list request-line-of request-fields request-body
+  response-line-of response-fields response-body request-line-method request-line-target
+  request-line-version status-line-version status-line-status status-line-reason
+  method-name version-text target-raw version-major version-minor chunked-chunks
+  chunked-trailers is-field-name is-field-value is-token)
+
+(export WriteError write-request write-response write-message write-request-checked
+  write-response-checked write-fields write-chunked check-fields check-request-line
+  check-response-line)
+
+(const crlf "\r\n")
+
+; What a checked write refuses. A field error names the field; the rest name
+; the piece of the start line that could not be written.
+(enum WriteError
+  (InvalidFieldName ((name String)))
+  (InvalidFieldValue ((name String)))
+  (InvalidMethod ((name String)))
+  (InvalidTarget ((text String)))
+  (InvalidStatus ((status i64)))
+  (InvalidVersion ((text String|)
+
+; --- Validation ---
+
+; The index of the first field that cannot be written, with which half of it is
+; wrong; -1 when every one of them is fine. One pass, and nothing is written
+; while it runs.
+(fn check-fields ((fields &FieldList)) -> (Result unit WriteError)
+  (let entries (fields-list fields))
+  (let size (len &entries))
+  (let mut index 0)
+  (let mut at -1)
+  (let mut invalid -1)
+  (while (< index size)
+    (match (get-ref &entries index)
+      ((Field :name name :value value)
+        (if (not (is-field-name name))
+          (do
+            (set at index)
+            (set invalid 0)
+            (break))
+          (when (not (is-field-value value))
+            (set at index)
+            (set invalid 1)
+            (break)))))
+    (set index (+ index 1)))
+  (if (< at 0)
+    (Result:Ok ())
+    (match (get-ref &entries at)
+      ((Field :name name :value _)
+        (if (= invalid 0)
+          (Result:Err (WriteError:InvalidFieldName (clone name)))
+          (Result:Err (WriteError:InvalidFieldValue (clone name|)
+
+(fn version-writable ((version &Version)) -> bool
+  (and (>= (version-major version) 0)
+    (and (<= (version-major version) 9)
+         (and (>= (version-minor version) 0) (<= (version-minor version) 9|)
+
+(fn check-version ((version &Version) (text &String)) -> (Result unit WriteError)
+  (if (version-writable version)
+    (Result:Ok ())
+    (Result:Err (WriteError:InvalidVersion (clone text|)
+
+(fn check-request-line ((line &RequestLine)) -> (Result unit WriteError)
+  (let method-text (method-name &(request-line-method line)))
+  (if (not (is-token &method-text))
+    (Result:Err (WriteError:InvalidMethod method-text))
+    (do
+      (let target (request-line-target line))
+      (let target-text (target-raw &target))
+      (if (or (= (len &target-text) 0) (not (all-visible &target-text)))
+        (Result:Err (WriteError:InvalidTarget target-text))
+        (do
+          (let version (request-line-version line))
+          (check-version &version &(version-text &version|)
+
+(fn check-response-line ((line &StatusLine)) -> (Result unit WriteError)
+  (let status (status-line-status line))
+  (if (or (< status 100) (> status 999))
+    (Result:Err (WriteError:InvalidStatus status))
+    (do
+      (let version (status-line-version line))
+      (check-version &version &(version-text &version|)
+
+(fn all-visible ((text &String)) -> bool
+  (let size (len text))
+  (let mut index 0)
+  (let mut ok true)
+  (while (< index size)
+    (let byte (byte-at text index))
+    (when (not (and (>= byte 33) (<= byte 126)))
+      (set ok false)
+      (break))
+    (set index (+ index 1)))
+  ok)
+
+; --- Writing ---
+
+; One field per line, `name: value` with a single space after the colon, which
+; is the canonical form RFC 9110 §5 recommends.
+(fn write-fields ((out &mut Builder) (fields &FieldList)) -> unit
+  (let entries (fields-list fields))
+  (let size (len &entries))
+  (let mut index 0)
+  (while (< index size)
+    (match (get-ref &entries index)
+      ((Field :name name :value value)
+        (write-str out name)
+        (write-str out &": ")
+        (write-str out value)
+        (write-str out &crlf)))
+    (set index (+ index 1|)
+
+; chunked-body = *chunk last-chunk trailer-section CRLF, RFC 9112 §7.1.
+(fn write-chunked ((out &mut Builder) (chunked &ChunkedBody)) -> unit
+  (let chunks (chunked-chunks chunked))
+  (let size (len &chunks))
+  (let mut index 0)
+  (while (< index size)
+    (let piece (get-ref &chunks index))
+    (write-str out &(hex-from-u64 (as u64 (len piece)) 0))
+    (write-str out &crlf)
+    (write-str out piece)
+    (write-str out &crlf)
+    (set index (+ index 1)))
+  (write-str out &"0")
+  (write-str out &crlf)
+  (let trailers (chunked-trailers chunked))
+  (write-fields out &trailers)
+  (write-str out &crlf))
+
+(fn write-body ((out &mut Builder) (body &Body)) -> unit
+  (match body
+    ((Body:None) ())
+    ((Body:Bytes data) (write-str out data))
+    ((Body:Chunked chunked) (write-chunked out chunked))
+    ((Body:CloseDelimited data) (write-str out data|)
+
+(fn write-request-into ((out &mut Builder) (request &Request)) -> unit
+  (let line (request-line-of request))
+  (let target (request-line-target &line))
+  (write-str out &(method-name &(request-line-method &line)))
+  (write-str out &" ")
+  (write-str out &(target-raw &target))
+  (write-str out &" ")
+  (write-str out &(version-text &(request-line-version &line)))
+  (write-str out &crlf)
+  (let fields (request-fields request))
+  (write-fields out &fields)
+  (write-str out &crlf)
+  (let body (request-body request))
+  (write-body out &body))
+
+; The space before an empty reason phrase is left out rather than written and
+; trimmed back: both forms parse, and the shorter one is what clients send.
+(fn write-response-into ((out &mut Builder) (response &Response)) -> unit
+  (let line (response-line-of response))
+  (write-str out &(version-text &(status-line-version &line)))
+  (write-str out &" ")
+  (write-i64 out (status-line-status &line))
+  (let reason (status-line-reason &line))
+  (when (> (len &reason) 0)
+    (write-str out &" ")
+    (write-str out &reason))
+  (write-str out &crlf)
+  (let fields (response-fields response))
+  (write-fields out &fields)
+  (write-str out &crlf)
+  (let body (response-body response))
+  (write-body out &body))
+
+; --- The entry points ---
+
+(fn write-request ((request &Request)) -> String
+  (let mut out (new))
+  (write-request-into &mut out request)
+  (build out))
+
+(fn write-response ((response &Response)) -> String
+  (let mut out (new))
+  (write-response-into &mut out response)
+  (build out))
+
+(fn write-message ((message &Message)) -> String
+  (match message
+    ((Message:RequestMessage request) (write-request request))
+    ((Message:ResponseMessage response) (write-response response|)
+
+(fn write-request-checked ((request &Request)) -> (Result String WriteError)
+  (let line (request-line-of request))
+  (match (check-request-line &line)
+    ((Result:Err error) (Result:Err error))
+    ((Result:Ok _)
+      (let fields (request-fields request))
+      (match (check-fields &fields)
+        ((Result:Err error) (Result:Err error))
+        ((Result:Ok _) (Result:Ok (write-request request|)
+
+(fn write-response-checked ((response &Response)) -> (Result String WriteError)
+  (let line (response-line-of response))
+  (match (check-response-line &line)
+    ((Result:Err error) (Result:Err error))
+    ((Result:Ok _)
+      (let fields (response-fields response))
+      (match (check-fields &fields)
+        ((Result:Err error) (Result:Err error))
+        ((Result:Ok _) (Result:Ok (write-response response|)

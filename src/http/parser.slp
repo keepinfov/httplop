@@ -1,0 +1,795 @@
+;; The HTTP/1.1 message parser (RFC 9112).
+;;
+;; Everything here is a byte scanner over a `String` in place: no allocation
+;; happens except for the text a field or a body actually needs, and every
+;; answer carries the number of bytes it used, so a caller holding a stream can
+;; drop what was consumed and keep the rest.
+;;
+;; The contract that makes this usable from a socket, and the reason it is
+;; shaped the way it is:
+;;
+;;   1. `parse-request-head` (or `parse-response-head`, or `parse-head` when the
+;;      kind is not known yet) answers `Parsed Head` as soon as a whole start
+;;      line and field section have arrived. Its `consumed` is where the body
+;;      starts.
+;;   2. `head-plan` says how much body follows: a count, chunked, or
+;;      close-delimited.
+;;   3. read that much (or as much as the socket gives), then call `parse-body`
+;;      with exactly the bytes after the head.
+;;   4. `Incomplete` is the answer that means "read more". It is a
+;;      `ParseErrorKind` so that it travels the same path as a real error, and
+;;      it is the only kind a caller should retry on. It always carries the
+;;      offset where the input ran out.
+;;   5. `parse-request` and `parse-response` are steps 1 to 3 for a caller that
+;;      already has the whole message in a buffer.
+;;
+;; Strictness, stated plainly, because a parser's leniency is a security
+;; property and hiding it would be the bug:
+;;
+;;   - the request line is `method SP target SP version` with exactly one SP
+;;     between the parts. RFC 9112 §3 permits a recipient to split on any
+;;     whitespace, and this one does not, because two parsers that disagree
+;;     about where a request line ends is what request smuggling is made of;
+;;   - a status line may omit the space after the code when the reason phrase
+;;     is empty (`HTTP/1.1 200`), which RFC 9112 §4's word-boundary leniency
+;;     covers and which clients in the wild send;
+;;   - a bare CR or LF is refused unless `strict-crlf` is off; see `Limits`;
+;;   - obs-fold is replaced with a space unless `reject-obs-fold` is on.
+
+(take std:prelude Result Option)
+(take std:string equals byte-at substring concat)
+(take http:types Version Method RequestTarget TargetForm RequestLine StatusLine Field
+  FieldList Request Response Body ChunkedBody BodyPlan Head Message Parsed ParseError
+  ParseErrorKind Limits version-new target-new request-line-new status-line-new
+  field-new chunked-new request-new response-new limits-max-start-line
+  limits-max-field-line limits-max-field-count limits-max-head-bytes
+  limits-max-body-bytes limits-max-chunk-size limits-strict-crlf limits-reject-obs-fold
+  limits-default error-new error-kind-of error-message-of error-offset-of
+  standard-method is-token is-field-name is-field-value is-digit is-ows trim-ows
+  empty-strings head-plan)
+(take http:framing plan-of)
+
+(export LineEnd ChunkClose line-end parse-request-head parse-response-head parse-head
+  parse-body parse-request parse-response parse-message decode-chunked make-error
+  reanchor shift-error is-incomplete-error)
+
+; --- Bytes the grammar is written with ---
+
+(const byte-ht 9)
+(const byte-lf 10)
+(const byte-cr 13)
+(const byte-sp 32)
+(const byte-colon 58)
+(const byte-semi 59)
+(const byte-slash 47)
+(const byte-dot 46)
+(const byte-star 42)
+
+; --- Errors ---
+
+; The 1-based line of a byte offset, counted in bytes. HTTP is a byte protocol
+; and a column is a byte position, exactly as `jsonlop` counts them.
+(fn line-of ((src &String) (offset i64)) -> i64
+  (let mut line 1)
+  (let mut index 0)
+  (while (< index offset)
+    (when (= (byte-at src index) byte-lf)
+      (set line (+ line 1)))
+    (set index (+ index 1)))
+  line)
+
+(fn column-of ((src &String) (offset i64)) -> i64
+  (let mut column 1)
+  (let mut index 0)
+  (while (< index offset)
+    (when (= (byte-at src index) byte-lf)
+      (set column 0))
+    (set column (+ column 1))
+    (set index (+ index 1)))
+  column)
+
+(fn make-error ((kind ParseErrorKind) (message String) (src &String) (pos i64))
+  -> ParseError
+  (let size (len src))
+  (let bounded (if (< pos 0) 0 (if (> pos size) size pos)))
+  (error-new kind message bounded (line-of src bounded) (column-of src bounded)))
+
+(fn incomplete ((message String) (src &String) (pos i64)) -> ParseError
+  (make-error (ParseErrorKind:Incomplete) message src pos))
+
+(fn is-incomplete-error ((error &ParseError)) -> bool
+  (match (error-kind-of error)
+    ((ParseErrorKind:Incomplete) true)
+    (_ false)))
+
+; A framing error is a fact about a field section rather than about a byte, so
+; it arrives with no position; this points it at the field section it came
+; from.
+(fn reanchor ((error &ParseError) (src &String) (offset i64)) -> ParseError
+  (let bounded (if (< offset 0) 0 offset))
+  (error-new (error-kind-of error) (error-message-of error) bounded
+    (line-of src bounded) (column-of src bounded)))
+
+; Move a position that was counted from the start of a slice to one counted
+; from the start of the buffer that slice came from.
+(fn shift-error ((error &ParseError) (src &String) (base i64)) -> ParseError
+  (let absolute (+ base (error-offset-of error)))
+  (let bounded (if (< absolute 0) 0 (if (> absolute (len src)) (len src) absolute)))
+  (error-new (error-kind-of error) (error-message-of error) bounded
+    (line-of src bounded) (column-of src bounded)))
+
+; --- Line endings ---
+
+(enum LineEnd
+  (End ((stop i64) (next i64)))
+  Missing
+  (Malformed ((at i64)))
+  (Overlong ((at i64|)
+
+; Where the line that starts at `pos` ends, and where the next one starts. A
+; CR that ends the input is `Missing` rather than `Malformed`: the LF may be
+; the next byte a socket hands over.
+(fn line-end ((src &String) (pos i64) (strict bool) (limit i64)) -> LineEnd
+  (let size (len src))
+  (let mut index pos)
+  (loop
+    (if (>= index size)
+      (break (LineEnd:Missing))
+      (if (> (- index pos) limit)
+        (break (LineEnd:Overlong index))
+        (let byte (byte-at src index))
+        (if (= byte byte-cr)
+          (if (>= (+ index 1) size)
+            (break (LineEnd:Missing))
+            (if (= (byte-at src (+ index 1)) byte-lf)
+              (break (LineEnd:End index (+ index 2)))
+              (break (LineEnd:Malformed index))))
+          (if (= byte byte-lf)
+            (if strict
+              (break (LineEnd:Malformed index))
+              (break (LineEnd:End index (+ index 1))))
+            (set index (+ index 1|)
+
+(enum ChunkClose
+  (Ok ((width i64)))
+  Short
+  (Bad ((at i64|)
+
+; What follows a chunk's data: CRLF, and nothing else.
+(fn chunk-closing-at ((src &String) (pos i64) (limits &Limits)) -> ChunkClose
+  (let size (len src))
+  (if (>= pos size)
+    (ChunkClose:Short)
+    (let byte (byte-at src pos))
+    (if (= byte byte-cr)
+      (if (>= (+ pos 1) size)
+        (ChunkClose:Short)
+        (if (= (byte-at src (+ pos 1)) byte-lf) (ChunkClose:Ok 2) (ChunkClose:Bad pos)))
+      (if (= byte byte-lf)
+        (if (limits-strict-crlf limits) (ChunkClose:Bad pos) (ChunkClose:Ok 1))
+        (ChunkClose:Bad pos|)
+
+; --- Versions, methods, targets ---
+;
+; These read a slice that is already known to be one complete line, so there is
+; no `Incomplete` among their answers: a short line is a real error, not a
+; partial read.
+
+(fn version-of-text ((text &String) (src &String) (base i64))
+  -> (Result Version ParseError)
+  (if (!= (len text) 8)
+    (Result:Err
+      (make-error (ParseErrorKind:InvalidVersion)
+        "an HTTP-version is HTTP/ followed by DIGIT.DIGIT" src base))
+    (if (and (= (byte-at text 0) 72)
+          (and (= (byte-at text 1) 84)
+            (and (= (byte-at text 2) 84)
+              (and (= (byte-at text 3) 80)
+                (and (= (byte-at text 4) byte-slash)
+                  (and (is-digit (byte-at text 5))
+                    (and (= (byte-at text 6) byte-dot)
+                         (is-digit (byte-at text 7)))))))))
+      (Result:Ok (version-new (- (byte-at text 5) 48) (- (byte-at text 7) 48)))
+      (Result:Err
+        (make-error (ParseErrorKind:InvalidVersion)
+          "an HTTP-version is HTTP/ followed by DIGIT.DIGIT" src base|)
+
+(fn method-of-text ((text &String) (src &String) (base i64))
+  -> (Result Method ParseError)
+  (if (not (is-token text))
+    (Result:Err
+      (make-error (ParseErrorKind:InvalidMethod)
+        "a method is the token before the first space" src base))
+    (match (standard-method text)
+      ((Option:Some method) (Result:Ok method))
+      ((Option:None) (Result:Ok (Method:Other (clone text|)
+
+; RFC 9112 §3.2's four forms. The classification is by shape and not by a URI
+; parse: this library keeps the target verbatim, and a caller that needs a
+; path or a host parses the raw text with the rules of its own scheme.
+(fn target-form-of ((text &String)) -> TargetForm
+  (if (and (= (len text) 1) (= (byte-at text 0) byte-star))
+    (TargetForm:Asterisk)
+    (if (= (byte-at text 0) byte-slash)
+      (TargetForm:Origin)
+      (if (has-scheme-separator text) (TargetForm:Absolute) (TargetForm:Authority|)
+
+(fn has-scheme-separator ((text &String)) -> bool
+  (let size (len text))
+  (let mut index 0)
+  (let mut found false)
+  (while (and (< index size) (not found))
+    (when (and (= (byte-at text index) byte-slash)
+            (and (>= index 1)
+                 (and (= (byte-at text (- index 1)) byte-colon) (< (+ index 1) size))))
+      (set found true))
+    (set index (+ index 1)))
+  found)
+
+(fn target-of-text ((text &String) (src &String) (base i64))
+  -> (Result RequestTarget ParseError)
+  (let size (len text))
+  (if (= size 0)
+    (Result:Err
+      (make-error (ParseErrorKind:InvalidTarget) "the request target is empty" src
+        base))
+    (if (not (all-vchar text))
+      (Result:Err
+        (make-error (ParseErrorKind:InvalidTarget)
+          "the request target must be visible ASCII" src base))
+      (Result:Ok (target-new (target-form-of text) (clone text|)
+
+(fn all-vchar ((text &String)) -> bool
+  (let size (len text))
+  (let mut index 0)
+  (let mut ok true)
+  (while (< index size)
+    (when (not (is-vchar (byte-at text index)))
+      (set ok false)
+      (break))
+    (set index (+ index 1)))
+  ok)
+
+(fn (inline) is-vchar ((byte i64)) -> bool
+  (and (>= byte 33) (<= byte 126)))
+
+; reason-phrase = *( HTAB / SP / VCHAR / obs-text ), RFC 9112 §4.
+(fn is-reason-text ((text &String)) -> bool
+  (let size (len text))
+  (let mut index 0)
+  (let mut ok true)
+  (while (< index size)
+    (let byte (byte-at text index))
+    (when (not
+            (or (= byte byte-ht)
+                (or (= byte byte-sp) (or (is-vchar byte) (>= byte 128)))))
+      (set ok false)
+      (break))
+    (set index (+ index 1)))
+  ok)
+
+; --- Start lines ---
+
+(fn parse-request-line ((src &String) (pos i64) (limits &Limits))
+  -> (Result (Parsed RequestLine) ParseError)
+  (match (line-end src pos (limits-strict-crlf limits) (limits-max-start-line limits))
+    ((LineEnd:Missing) (Result:Err (incomplete "expected a request line" src pos)))
+    ((LineEnd:Malformed at)
+      (Result:Err
+        (make-error (ParseErrorKind:InvalidStartLine)
+          "a bare CR or LF in the request line" src at)))
+    ((LineEnd:Overlong at)
+      (Result:Err
+        (make-error (ParseErrorKind:LimitExceeded)
+          "the request line is longer than the configured limit" src at)))
+    ((LineEnd:End stop next)
+      (request-line-of-slice (substring src pos stop) src pos next|)
+
+(fn request-line-of-slice ((text String) (src &String) (base i64) (next i64))
+  -> (Result (Parsed RequestLine) ParseError)
+  (let size (len &text))
+  (let mut first -1)
+  (let mut index 0)
+  (while (and (< index size) (< first 0))
+    (when (= (byte-at &text index) byte-sp)
+      (set first index))
+    (set index (+ index 1)))
+  (if (< first 0)
+    (Result:Err
+      (make-error (ParseErrorKind:InvalidStartLine)
+        "a request line is method SP target SP version" src base))
+    (do
+      (let mut second -1)
+      (let mut scan (+ first 1))
+      (while (and (< scan size) (< second 0))
+        (when (= (byte-at &text scan) byte-sp)
+          (set second scan))
+        (set scan (+ scan 1)))
+      (if (< second 0)
+        (Result:Err
+          (make-error (ParseErrorKind:InvalidStartLine)
+            "a request line is method SP target SP version" src (+ base first)))
+        (do
+          (let method-text (substring &text 0 first))
+          (let target-text (substring &text (+ first 1) second))
+          (let version-text (substring &text (+ second 1) size))
+          (match (method-of-text &method-text src base)
+            ((Result:Err error) (Result:Err error))
+            ((Result:Ok method)
+              (match (target-of-text &target-text src (+ base (+ first 1)))
+                ((Result:Err error) (Result:Err error))
+                ((Result:Ok target)
+                  (match (version-of-text &version-text src (+ base (+ second 1)))
+                    ((Result:Err error) (Result:Err error))
+                    ((Result:Ok version)
+                      (Result:Ok
+                        (Parsed :value (request-line-new method target version)
+                                :consumed (- next base|)
+
+(fn parse-status-line ((src &String) (pos i64) (limits &Limits))
+  -> (Result (Parsed StatusLine) ParseError)
+  (match (line-end src pos (limits-strict-crlf limits) (limits-max-start-line limits))
+    ((LineEnd:Missing) (Result:Err (incomplete "expected a status line" src pos)))
+    ((LineEnd:Malformed at)
+      (Result:Err
+        (make-error (ParseErrorKind:InvalidStartLine)
+          "a bare CR or LF in the status line" src at)))
+    ((LineEnd:Overlong at)
+      (Result:Err
+        (make-error (ParseErrorKind:LimitExceeded)
+          "the status line is longer than the configured limit" src at)))
+    ((LineEnd:End stop next)
+      (status-line-of-slice (substring src pos stop) src pos next|)
+
+(fn status-line-of-slice ((text String) (src &String) (base i64) (next i64))
+  -> (Result (Parsed StatusLine) ParseError)
+  (let size (len &text))
+  (if (< size 12)
+    (Result:Err
+      (make-error (ParseErrorKind:InvalidStartLine)
+        "a status line is HTTP-version SP status-code SP reason" src base))
+    (do
+      (let version-text (substring &text 0 8))
+      (match (version-of-text &version-text src base)
+        ((Result:Err error) (Result:Err error))
+        ((Result:Ok version)
+          (if (not (= (byte-at &text 8) byte-sp))
+            (Result:Err
+              (make-error (ParseErrorKind:InvalidStartLine)
+                "a space follows the HTTP-version" src (+ base 8)))
+            (if (not
+                  (and (is-digit (byte-at &text 9))
+                    (and (is-digit (byte-at &text 10)) (is-digit (byte-at &text 11)))))
+              (Result:Err
+                (make-error (ParseErrorKind:InvalidStatus)
+                  "a status code is exactly three digits" src (+ base 9)))
+              (do
+                (let status
+                  (+
+                    (+ (* (- (byte-at &text 9) 48) 100)
+                       (* (- (byte-at &text 10) 48) 10))
+                    (- (byte-at &text 11) 48)))
+                ; The space between the code and the reason may be absent when
+                ; the reason is; anything else after the third digit must be
+                ; introduced by that space.
+                (if (= size 12)
+                  (Result:Ok
+                    (Parsed :value (status-line-new version status "")
+                            :consumed (- next base)))
+                  (if (not (= (byte-at &text 12) byte-sp))
+                    (Result:Err
+                      (make-error (ParseErrorKind:InvalidStartLine)
+                        "a space follows the status code" src (+ base 12)))
+                    (do
+                      (let reason (substring &text 13 size))
+                      (if (not (is-reason-text &reason))
+                        (Result:Err
+                          (make-error (ParseErrorKind:InvalidStartLine)
+                            "the reason phrase holds only HTAB, SP and visible bytes"
+                            src (+ base 13)))
+                        (Result:Ok
+                          (Parsed :value (status-line-new version status reason)
+                                  :consumed (- next base|)
+
+; --- The field section ---
+
+; Zero or more field lines, ended by an empty one. `consumed` counts from
+; `pos`, including the empty terminator, which is what a caller needs to find
+; the body.
+(fn parse-field-lines ((src &String) (pos i64) (limits &Limits))
+  -> (Result (Parsed FieldList) ParseError)
+  (let mut entries (list (field-new "" "")))
+  (let discarded (remove &mut entries 0))
+  (let mut index pos)
+  (let mut count 0)
+  (loop
+    (match (line-end src index (limits-strict-crlf limits)
+             (limits-max-field-line limits))
+      ((LineEnd:Missing)
+        (break
+          (Result:Err (incomplete "expected the end of the field section" src index))))
+      ((LineEnd:Malformed at)
+        (break
+          (Result:Err
+            (make-error (ParseErrorKind:Syntax) "a bare CR or LF in a field line" src
+              at))))
+      ((LineEnd:Overlong at)
+        (break
+          (Result:Err
+            (make-error (ParseErrorKind:LimitExceeded)
+              "a field line is longer than the configured limit" src at))))
+      ((LineEnd:End stop next)
+        (let line (substring src index stop))
+        (if (= (len &line) 0)
+          (break
+            (Result:Ok
+              (Parsed :value (FieldList :fields (clone &entries))
+                      :consumed (- next pos))))
+          (do
+            (let lead (byte-at &line 0))
+            (if (or (= lead byte-sp) (= lead byte-ht))
+              (if (limits-reject-obs-fold limits)
+                (break
+                  (Result:Err
+                    (make-error (ParseErrorKind:InvalidFieldName)
+                      "obs-fold is refused by these limits" src index)))
+                (match (fold-into &mut entries &line src index)
+                  ((Result:Err error) (break (Result:Err error)))
+                  ((Result:Ok _) ())))
+              (do
+                (match (field-line-of &line src index)
+                  ((Result:Err error) (break (Result:Err error)))
+                  ((Result:Ok field) (push &mut entries field)))
+                (set count (+ count 1))
+                (when (> count (limits-max-field-count limits))
+                  (break
+                    (Result:Err
+                      (make-error (ParseErrorKind:LimitExceeded)
+                        "more field lines than the configured limit" src index))))))
+            (when (> next (limits-max-head-bytes limits))
+              (break
+                (Result:Err
+                  (make-error (ParseErrorKind:LimitExceeded)
+                    "the field section is larger than the configured limit" src
+                    index))))
+            (set index next|)
+
+; field-line = field-name ":" OWS field-value OWS. A space before the colon is
+; refused rather than trimmed: RFC 9112 §5.1 requires it to be, and a parser
+; that trims it disagrees with one that does not about where a name ends.
+(fn field-line-of ((line &String) (src &String) (base i64)) -> (Result Field ParseError)
+  (let size (len line))
+  (let mut colon -1)
+  (let mut index 0)
+  (while (and (< index size) (< colon 0))
+    (when (= (byte-at line index) byte-colon)
+      (set colon index))
+    (set index (+ index 1)))
+  (if (< colon 0)
+    (Result:Err
+      (make-error (ParseErrorKind:InvalidFieldName) "a field line is name \":\" value"
+        src base))
+    (do
+      (let name (substring line 0 colon))
+      (if (not (is-field-name &name))
+        (Result:Err
+          (make-error (ParseErrorKind:InvalidFieldName)
+            "a field name must be a token, with no space before the colon" src base))
+        (do
+          (let value (trim-ows &(substring line (+ colon 1) size)))
+          (if (not (is-field-value &value))
+            (Result:Err
+              (make-error (ParseErrorKind:InvalidFieldValue)
+                          "a field value holds no control byte other than HTAB"
+                          src
+                          (+ base (+ colon 1))))
+            (Result:Ok (field-new name value|)
+
+; RFC 9112 §5.2: an obs-fold is a CRLF followed by at least one SP or HTAB, and
+; a recipient must either refuse it or replace it with a space. Refusing is
+; `Limits`' business; replacing is this.
+(fn fold-into ((entries &mut (List Field)) (line &String) (src &String) (base i64))
+  -> (Result unit ParseError)
+  (let count (len entries))
+  (if (= count 0)
+    (Result:Err
+      (make-error (ParseErrorKind:InvalidFieldName)
+        "a folded line continues a field line, and there was none" src base))
+    (do
+      (let extra (trim-ows line))
+      (if (not (is-field-value &extra))
+        (Result:Err
+          (make-error (ParseErrorKind:InvalidFieldValue)
+            "a folded line holds no control byte other than HTAB" src base))
+        (do
+          (let prior (remove entries (- count 1)))
+          (match prior
+            ((Field :name name :value value)
+              (let spaced (concat &value &" "))
+              (let joined (concat &spaced &extra))
+              (push entries (field-new name joined))
+              (Result:Ok (|)
+
+; --- Heads ---
+
+(fn starts-with-http ((src &String)) -> bool
+  (and (>= (len src) 5)
+    (and (= (byte-at src 0) 72)
+      (and (= (byte-at src 1) 84)
+        (and (= (byte-at src 2) 84)
+             (and (= (byte-at src 3) 80) (= (byte-at src 4) byte-slash|)
+
+(fn parse-request-head ((src &String) (limits &Limits))
+  -> (Result (Parsed Head) ParseError)
+  (match (parse-request-line src 0 limits)
+    ((Result:Err error) (Result:Err error))
+    ((Result:Ok line-parsed)
+      (match line-parsed
+        ((Parsed :value line :consumed line-bytes)
+          (match (parse-field-lines src line-bytes limits)
+            ((Result:Err error) (Result:Err error))
+            ((Result:Ok fields-parsed)
+              (match fields-parsed
+                ((Parsed :value fields :consumed field-bytes)
+                  (match (plan-of &fields true limits)
+                    ((Result:Err error) (Result:Err (reanchor &error src line-bytes)))
+                    ((Result:Ok plan)
+                      (Result:Ok
+                        (Parsed :value (Head:RequestHead line fields plan)
+                                :consumed (+ line-bytes field-bytes|)
+
+(fn parse-response-head ((src &String) (limits &Limits))
+  -> (Result (Parsed Head) ParseError)
+  (match (parse-status-line src 0 limits)
+    ((Result:Err error) (Result:Err error))
+    ((Result:Ok line-parsed)
+      (match line-parsed
+        ((Parsed :value line :consumed line-bytes)
+          (match (parse-field-lines src line-bytes limits)
+            ((Result:Err error) (Result:Err error))
+            ((Result:Ok fields-parsed)
+              (match fields-parsed
+                ((Parsed :value fields :consumed field-bytes)
+                  (match (plan-of &fields false limits)
+                    ((Result:Err error) (Result:Err (reanchor &error src line-bytes)))
+                    ((Result:Ok plan)
+                      (Result:Ok
+                        (Parsed :value (Head:ResponseHead line fields plan)
+                                :consumed (+ line-bytes field-bytes|)
+
+; Whichever kind the start line turns out to be. A server reading a request
+; knows and should say so; this is for a caller that does not, and the five
+; bytes `HTTP/` are what decide, because no method may contain them (a `/` is
+; not a token byte).
+(fn parse-head ((src &String) (limits &Limits)) -> (Result (Parsed Head) ParseError)
+  (if (< (len src) 5)
+    (Result:Err (incomplete "expected a start line" src 0))
+    (if (starts-with-http src)
+      (parse-response-head src limits)
+      (parse-request-head src limits|)
+
+; --- Bodies ---
+
+(fn (inline) hex-value ((byte i64)) -> i64
+  (if (and (>= byte 48) (<= byte 57))
+    (- byte 48)
+    (if (and (>= byte 65) (<= byte 70))
+      (+ (- byte 65) 10)
+      (if (and (>= byte 97) (<= byte 102)) (+ (- byte 97) 10) -1|)
+
+; chunk-size = 1*HEXDIG. At most 15 digits are accepted, which keeps the total
+; below 2^60 and the accumulation from trapping.
+(fn chunk-size-value ((text &String)) -> (Result i64 ParseError)
+  (let size (len text))
+  (if (= size 0)
+    (Result:Err
+      (error-new (ParseErrorKind:Syntax)
+        "a chunk size is one or more hexadecimal digits" 0 0 0))
+    (if (> size 15)
+      (Result:Err
+        (error-new (ParseErrorKind:LimitExceeded)
+          "a chunk size of more than fifteen digits is refused" 0 0 0))
+      (do
+        (let mut index 0)
+        (let mut total 0)
+        (let mut ok true)
+        (while (< index size)
+          (let digit (hex-value (byte-at text index)))
+          (when (< digit 0)
+            (set ok false)
+            (break))
+          (set total (+ (* total 16) digit))
+          (set index (+ index 1)))
+        (if ok
+          (Result:Ok total)
+          (Result:Err
+            (error-new (ParseErrorKind:Syntax)
+              "a chunk size is one or more hexadecimal digits" 0 0 0|)
+
+; chunk-ext is `;` token [ "=" value ] and a recipient must ignore what it does
+; not understand (RFC 9112 §7.1.1), so the shape is checked and the content is
+; left alone. The position in a failure is relative to the text.
+(fn chunk-size-of ((text &String)) -> (Result i64 ParseError)
+  (let size (len text))
+  (let mut semi -1)
+  (let mut index 0)
+  (while (and (< index size) (< semi 0))
+    (when (= (byte-at text index) byte-semi)
+      (set semi index))
+    (set index (+ index 1)))
+  (if (< semi 0)
+    (chunk-size-value text)
+    (do
+      (let size-text (substring text 0 semi))
+      (let extension (substring text (+ semi 1) size))
+      (if (not (is-chunk-extension &extension))
+        (Result:Err
+          (error-new (ParseErrorKind:Syntax)
+            "a chunk extension holds no control byte other than HTAB" (+ semi 1) 0 0))
+        (chunk-size-value &size-text|)
+
+(fn is-chunk-extension ((text &String)) -> bool
+  (let size (len text))
+  (let mut index 0)
+  (let mut ok true)
+  (while (< index size)
+    (let byte (byte-at text index))
+    (when (not
+            (or (= byte byte-ht)
+                (or (= byte byte-sp) (or (is-vchar byte) (>= byte 128)))))
+      (set ok false)
+      (break))
+    (set index (+ index 1)))
+  ok)
+
+; The chunked transfer coding, RFC 9112 §7.1. `consumed` counts from `pos` and
+; includes the trailer section and its empty terminator, so the bytes after it
+; are the next message's — which is what makes a pipelined read possible.
+(fn decode-chunked ((src &String) (pos i64) (limits &Limits))
+  -> (Result (Parsed ChunkedBody) ParseError)
+  (let mut chunks (empty-strings))
+  (let mut index pos)
+  (let mut total 0)
+  (loop
+    (match (line-end src index (limits-strict-crlf limits)
+             (limits-max-field-line limits))
+      ((LineEnd:Missing)
+        (break (Result:Err (incomplete "expected a chunk size" src index))))
+      ((LineEnd:Malformed at)
+        (break
+          (Result:Err
+            (make-error (ParseErrorKind:Syntax) "a bare CR or LF in a chunk size" src
+              at))))
+      ((LineEnd:Overlong at)
+        (break
+          (Result:Err
+            (make-error (ParseErrorKind:LimitExceeded)
+              "the chunk size line is longer than the configured limit" src at))))
+      ((LineEnd:End stop next)
+        (let text (substring src index stop))
+        (match (chunk-size-of &text)
+          ((Result:Err error) (break (Result:Err (shift-error &error src index))))
+          ((Result:Ok size)
+            (if (> size (limits-max-chunk-size limits))
+              (break
+                (Result:Err
+                  (make-error (ParseErrorKind:LimitExceeded)
+                    "a chunk is larger than the configured limit" src index)))
+              (if (= size 0)
+                ; last-chunk, then the trailer section
+                (match (parse-field-lines src next limits)
+                  ((Result:Err error) (break (Result:Err error)))
+                  ((Result:Ok trailers-parsed)
+                    (match trailers-parsed
+                      ((Parsed :value trailers :consumed trailer-bytes)
+                        (break
+                          (Result:Ok
+                            (Parsed :value (chunked-new (clone &chunks) trailers)
+                                    :consumed (- (+ next trailer-bytes) pos))))))))
+                (if (< (len src) (+ next size))
+                  (break
+                    (Result:Err
+                      (incomplete "the chunk data is not all here yet" src (len src))))
+                  (match (chunk-closing-at src (+ next size) limits)
+                    ((ChunkClose:Short)
+                      (break
+                        (Result:Err
+                          (incomplete "the chunk data is not all here yet" src
+                            (len src)))))
+                    ((ChunkClose:Bad at)
+                      (break
+                        (Result:Err
+                          (make-error (ParseErrorKind:Syntax)
+                            "a chunk's data is followed by CRLF" src at))))
+                    ((ChunkClose:Ok width)
+                      (push &mut chunks (substring src next (+ next size)))
+                      (set total (+ total size))
+                      (when (> total (limits-max-body-bytes limits))
+                        (break
+                          (Result:Err
+                            (make-error (ParseErrorKind:LimitExceeded)
+                              "the body is larger than the configured limit" src
+                              index))))
+                      (set index (+ (+ next size) width|)
+
+; The body the plan asks for, read from the bytes that follow the head. For a
+; close-delimited body the caller passes what it read and the connection's
+; close is what ended it; for a chunked one the answer may be `Incomplete`,
+; which means "read more and call again with the larger slice".
+(fn parse-body ((head &Head) (src &String) (limits &Limits))
+  -> (Result (Parsed Body) ParseError)
+  (match (head-plan head)
+    ((BodyPlan:NoBody) (Result:Ok (Parsed :value (Body:None) :consumed 0)))
+    ((BodyPlan:Fixed length)
+      (if (> length (limits-max-body-bytes limits))
+        (Result:Err
+          (make-error (ParseErrorKind:LimitExceeded)
+            "the body is larger than the configured limit" src 0))
+        (if (< (len src) length)
+          (Result:Err (incomplete "the body is not all here yet" src (len src)))
+          (Result:Ok
+            (Parsed :value (Body:Bytes (substring src 0 length)) :consumed length)))))
+    ((BodyPlan:Chunked)
+      (match (decode-chunked src 0 limits)
+        ((Result:Err error) (Result:Err error))
+        ((Result:Ok chunked-parsed)
+          (match chunked-parsed
+            ((Parsed :value chunked :consumed used)
+              (Result:Ok (Parsed :value (Body:Chunked chunked) :consumed used)))))))
+    ((BodyPlan:UntilClose)
+      (Result:Ok
+        (Parsed :value (Body:CloseDelimited (substring src 0 (len src)))
+                :consumed (len src|)
+
+; --- Whole messages ---
+
+(fn parse-request ((src &String) (limits &Limits)) -> (Result Request ParseError)
+  (match (parse-request-head src limits)
+    ((Result:Err error) (Result:Err error))
+    ((Result:Ok head-parsed)
+      (match head-parsed
+        ((Parsed :value head :consumed head-bytes)
+          (let rest (substring src head-bytes (len src)))
+          (match (parse-body &head &rest limits)
+            ((Result:Err error) (Result:Err (shift-error &error src head-bytes)))
+            ((Result:Ok body-parsed)
+              (match body-parsed
+                ((Parsed :value body :consumed _)
+                  (match head
+                    ((Head:RequestHead line fields plan)
+                      (Result:Ok (request-new line fields body)))
+                    ((Head:ResponseHead line fields plan)
+                      (Result:Err
+                        (make-error (ParseErrorKind:InvalidStartLine)
+                          "expected a request, found a status line" src 0|)
+
+(fn parse-response ((src &String) (limits &Limits)) -> (Result Response ParseError)
+  (match (parse-response-head src limits)
+    ((Result:Err error) (Result:Err error))
+    ((Result:Ok head-parsed)
+      (match head-parsed
+        ((Parsed :value head :consumed head-bytes)
+          (let rest (substring src head-bytes (len src)))
+          (match (parse-body &head &rest limits)
+            ((Result:Err error) (Result:Err (shift-error &error src head-bytes)))
+            ((Result:Ok body-parsed)
+              (match body-parsed
+                ((Parsed :value body :consumed _)
+                  (match head
+                    ((Head:ResponseHead line fields plan)
+                      (Result:Ok (response-new line fields body)))
+                    ((Head:RequestHead line fields plan)
+                      (Result:Err
+                        (make-error (ParseErrorKind:InvalidStartLine)
+                          "expected a response, found a request line" src 0|)
+
+(fn parse-message ((src &String) (limits &Limits)) -> (Result Message ParseError)
+  (if (< (len src) 5)
+    (Result:Err (incomplete "expected a start line" src 0))
+    (if (starts-with-http src)
+      (match (parse-response src limits)
+        ((Result:Err error) (Result:Err error))
+        ((Result:Ok response) (Result:Ok (Message:ResponseMessage response))))
+      (match (parse-request src limits)
+        ((Result:Err error) (Result:Err error))
+        ((Result:Ok request) (Result:Ok (Message:RequestMessage request|)

@@ -1,0 +1,81 @@
+;; Building a message that is worth sending.
+;;
+;; `http:types` makes a `Field` and a `FieldList` out of anything at all;
+;; this module is where a name that is not a token and a value carrying a CR
+;; are refused, and refused *before* anything is changed, so a caller that
+;; ignores the `Result` has still not written a header that splits in two.
+;;
+;; The asymmetry with parsing is the point. A parser must accept what other
+;; people send (within the RFC), because refusing valid traffic is a bug; a
+;; builder must refuse what this program would send, because emitting a header
+;; that a second parser reads differently is an attack, not a style choice.
+
+(take std:prelude Result Option)
+(take std:string from-i64)
+(take http:types Field FieldList FieldError Body Request Response field-new
+  field-name-equals request-line-of request-fields request-new response-line-of
+  response-fields response-new is-field-name is-field-value)
+
+(export field-append field-set field-remove field-set-content-length request-with-body
+  response-with-body)
+
+; Appends, keeping any field of the same name that is already there. RFC 9110
+; §5.2 makes a repeated field equivalent to one comma-combined field, and the
+; list is what preserves the choice.
+(fn field-append ((fields &mut FieldList) (name String) (value String))
+  -> (Result unit FieldError)
+  (if (not (is-field-name &name))
+    (Result:Err (FieldError:InvalidName name))
+    (if (not (is-field-value &value))
+      (Result:Err (FieldError:InvalidValue name))
+      (do
+        (match fields
+          ((FieldList :fields entries) (push entries (field-new name value))))
+        (Result:Ok (|)
+
+; Replaces every field of that name with one. The name is compared
+; case-insensitively, because a message that already carries
+; `content-length: 3` and gains a `Content-Length` would otherwise end up with
+; two of them, which RFC 9112 §6.1 calls a smuggling attempt.
+(fn field-set ((fields &mut FieldList) (name String) (value String))
+  -> (Result unit FieldError)
+  (if (not (is-field-name &name))
+    (Result:Err (FieldError:InvalidName name))
+    (if (not (is-field-value &value))
+      (Result:Err (FieldError:InvalidValue name))
+      (do
+        (field-remove fields &name)
+        (match fields
+          ((FieldList :fields entries) (push entries (field-new name value))))
+        (Result:Ok (|)
+
+; Drops every field of that name. Walking from the back keeps the indices of
+; the ones still to be looked at valid as the removals happen.
+(fn field-remove ((fields &mut FieldList) (name &String)) -> unit
+  (match fields
+    ((FieldList :fields entries)
+      (let mut index (len entries))
+      (while (> index 0)
+        (set index (- index 1))
+        (match (get-ref entries index)
+          ((Field :name held :value _)
+            (when (field-name-equals held name)
+              (let dropped (remove entries index|)
+
+; The one field a body needs, written from the body's own length.
+(fn field-set-content-length ((fields &mut FieldList) (length i64))
+  -> (Result unit FieldError)
+  (field-set fields "Content-Length" (from-i64 length)))
+
+; A message with a different body. The whole message is rebuilt rather than
+; a field written through a borrow, which is what keeps this module free of
+; mutation outside the field list it owns.
+(fn request-with-body ((request Request) (body Body)) -> Request
+  (let line (request-line-of &request))
+  (let fields (request-fields &request))
+  (request-new line fields body))
+
+(fn response-with-body ((response Response) (body Body)) -> Response
+  (let line (response-line-of &response))
+  (let fields (response-fields &response))
+  (response-new line fields body))

@@ -1,0 +1,68 @@
+;; The bytes-in, bytes-out shape, which is the one thing a network library
+;; needs from this package.
+;;
+;; A `std:net` that does not exist yet will read bytes from a socket and want
+;; one function that turns them into bytes to write back. That function is
+;; `serve-request` here, and it is written so that nothing about the socket
+;; leaks into it: the input is a `String` of bytes, the handler is an ordinary
+;; function value, and the answer is a `String` of bytes.
+;;
+;; It is deliberately not a loop. A real server owns the socket, the timeouts
+;; and the connection's lifetime, and a parser that owned them too could not be
+;; used from a test. What this module supplies is the part that is the same
+;; everywhere: parse, dispatch, answer, and answer *something* even when the
+;; request could not be read, because an HTTP server that closes the connection
+;; without a response leaves the client guessing.
+;;
+;; For a caller that needs the body before it can dispatch — the large upload
+;; case — the two halves are already separate: `parse-request-head`,
+;; `head-plan`, then `parse-body`. See the header of `http:parser`.
+
+(take std:prelude Result Option)
+(take std:string concat from-i64)
+(take http:types Version Request Response Body FieldList ParseError Limits version-new
+  status-line-new default-reason response-new fields-new request-line-of
+  request-line-method request-line-target method-name target-raw error-message-of)
+(take http:parser parse-request)
+(take http:serializer write-response)
+(take http:builder field-set)
+
+(export respond respond-missing echo-request serve-request)
+
+; A response with a body and the length that says how long it is. The name and
+; the value are a literal and the digits of a length, so the builder cannot
+; refuse them; the `Result` is matched anyway because a builder that is
+; ignored once is a builder that is ignored everywhere.
+(fn respond ((status i64) (body String)) -> Response
+  (let line (status-line-new (version-new 1 1) status (default-reason status)))
+  (let mut fields (fields-new))
+  (match (field-set &mut fields "Content-Length" (from-i64 (len &body)))
+    ((Result:Ok _) ())
+    ((Result:Err _) ()))
+  (response-new line fields (Body:Bytes body)))
+
+; What a server answers when the request could not be read at all. RFC 9112
+; §2.2 asks a recipient to send a 400 rather than drop the connection, and the
+; parser's message is the only thing that can be said about why.
+(fn respond-missing ((error &ParseError)) -> Response
+  (let opening "malformed request: ")
+  (let detail (concat &opening &(error-message-of error)))
+  (respond 400 detail))
+
+(fn echo-request ((request &Request)) -> Response
+  (let line (request-line-of request))
+  (let method-text (method-name &(request-line-method &line)))
+  (let target (request-line-target &line))
+  (let opening (concat &method-text &" "))
+  (let body (concat &opening &(target-raw &target)))
+  (respond 200 body))
+
+; Bytes in, bytes out. A parse failure is a 400 with the reason in the body,
+; not a dropped connection, so the answer is always a complete response.
+(fn serve-request ((raw &String) (limits &Limits) (handler (Fn ((& Request)) Response)))
+  -> String
+  (match (parse-request raw limits)
+    ((Result:Err error) (write-response &(respond-missing &error)))
+    ((Result:Ok request)
+      (let response (handler &request))
+      (write-response &response|)

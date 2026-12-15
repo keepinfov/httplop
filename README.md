@@ -1,0 +1,207 @@
+# httplop
+
+HTTP/1.1 message parsing and serialization for
+[Slopium](https://github.com/keepinfov/slopium) 0.15.0 or later.
+
+The message syntax is RFC 9112's and the semantics are RFC 9110's. There is no
+network in this package and there will not be one: it reads bytes and writes
+bytes, and a caller that has a socket supplies the socket. That is what makes
+it testable, and it is what makes it the right shape for a `std:net` to use
+later without this package changing.
+
+## What it provides
+
+- Request lines, status lines, the field section, and the four request-target
+  forms of RFC 9112 §3.2, with the raw target kept verbatim.
+- Field lines with `tchar` name validation, OWS trimming, `obs-text` values,
+  and obs-fold either replaced by a space (RFC 9112 §5.2) or refused.
+- Message framing per RFC 9112 §6: `Content-Length`, `Transfer-Encoding`,
+  the chunked transfer coding, the trailer section, and close-delimited
+  responses.
+- The rules that stop request smuggling: `Transfer-Encoding` and
+  `Content-Length` in one message is an error; a `Content-Length` that is not
+  1*DIGIT, or that disagrees with itself, is an error.
+- Byte offsets plus 1-based line and column positions in `ParseError`, and an
+  `Incomplete` kind that means "read more" rather than "malformed".
+- `Limits`: a ceiling on the start line, a field line, the field count, the
+  head, the body and a single chunk. Every one of them is the caller's to
+  lower, and a parser with no ceiling is a denial of service waiting for a
+  caller.
+- A serializer with an unchecked and a checked entry point, and a builder that
+  refuses a field name or value that could split a header in two.
+- Linear output construction through Slopium's `std:builder`.
+
+## Install
+
+```toml
+[dependencies]
+std = { toolchain = true }
+httplop = { git = "https://github.com/keepinfov/httplop.git", tag = "v0.1.0" }
+```
+
+## Parse a request
+
+```lisp
+(take httplop:lib Request parse-request Limits limits-default
+  request-line-of request-line-method request-line-target method-name target-raw
+  request-fields fields-first)
+(take std:prelude Result Option)
+(take std:io println)
+
+(fn main () -> i32
+  (let raw "GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n")
+  (match (parse-request &raw &(limits-default))
+    ((Result:Err _) 1)
+    ((Result:Ok request)
+      (let line (request-line-of &request))
+      (println &(method-name &(request-line-method &line)))
+      (let target (request-line-target &line))
+      (println &(target-raw &target))
+      (let fields (request-fields &request))
+      (match (fields-first &fields &"host")
+        ((Option:Some host) (println &host))
+        ((Option:None) ()))
+      0)))
+```
+
+## Parse from a socket
+
+`parse-request` is for a message that is already in a buffer. For a stream, the
+head and the body are separate, which is the whole reason `BodyPlan` exists:
+
+```lisp
+(take httplop:lib Head BodyPlan parse-request-head parse-body head-plan plan-length)
+(take std:prelude Result Option)
+
+;; 1. read until parse-request-head answers
+;; 2. head-plan says how much body follows:
+;;      BodyPlan:NoBody        none
+;;      BodyPlan:Fixed n       exactly n bytes
+;;      BodyPlan:Chunked       until the chunked body ends
+;;      BodyPlan:UntilClose    until the connection closes
+;; 3. call parse-body with the bytes after `consumed`
+;;
+;; The head carries its start line too: `head-request-line` gives the method
+;; and target to route on before the body has arrived, and `head-status-line`
+;; does the same for a response. That is what makes `parse-request-head` and
+;; `parse-body` separable rather than two halves of one call.
+;;
+;; A `ParseErrorKind:Incomplete` is the answer that means "read more and call
+;; again with a larger slice". Every other kind is a real error.
+```
+
+`Parsed.consumed` is the number of bytes the parse used, so a caller holding a
+buffer drops that prefix and keeps the rest — which is what makes pipelined
+requests work, and what `decode-chunked` uses to stop exactly at the end of a
+chunked body and no further.
+
+## Build and serialize
+
+```lisp
+(take httplop:lib Response response-new Body status-line-new version-new
+  default-reason fields-new field-set-content-length write-response-checked)
+(take std:prelude Result)
+
+(fn ok ((text String)) -> Response
+  (let mut fields (fields-new))
+  (let sized (field-set-content-length &mut fields (len &text)))
+  (response-new
+    (status-line-new (version-new 1 1) 200 (default-reason 200))
+    fields
+    (Body:Bytes text)))
+```
+
+`write-response` and `write-request` always produce the bytes they are given.
+`write-response-checked` and `write-request-checked` first prove that every line
+is one a parser could read back: a field name that is not a token, a value
+carrying a CR, a status that is not three digits and a target with a space in it
+are each refused by name. The pair mirrors `jsonlop`'s `stringify` and
+`stringify-checked`, and for the same reason: refusing is the caller's decision
+to make.
+
+## Bytes in, bytes out
+
+```lisp
+(take httplop:lib Request Response serve-request echo-request Limits limits-default)
+
+(fn answer ((socket-bytes &String)) -> String
+  (serve-request socket-bytes &(limits-default) echo-request))
+```
+
+`serve-request` parses, calls the handler and writes the response. A request
+that cannot be read at all becomes a `400` carrying the parser's reason, because
+a server that drops the connection leaves the client guessing. The handler is an
+ordinary function value — there are no traits in this language — so a real
+server passes its router and a test passes a stub.
+
+## Public model
+
+```text
+Version        major, minor
+Method         Get Head Post Put Delete Connect Options Trace Patch | Other(name)
+RequestTarget  form (Origin | Absolute | Authority | Asterisk), raw
+RequestLine    method, target, version
+StatusLine     version, status, reason
+Field          name, value
+FieldList      fields, in arrival order, duplicates kept
+Request        line, fields, body
+Response       line, fields, body
+Body           None | Bytes(String) | Chunked(ChunkedBody) | CloseDelimited(String)
+ChunkedBody    chunks, trailers
+BodyPlan       NoBody | Fixed(length) | Chunked | UntilClose
+Head           RequestHead(line, fields, plan) | ResponseHead(line, fields, plan)
+Message        RequestMessage(Request) | ResponseMessage(Response)
+Parsed(T)      value, consumed
+ParseError     kind, message, offset, line, column
+Limits         the six ceilings, strict-crlf, reject-obs-fold
+```
+
+Accessors clone their result, because a reference cannot leave the Slopium
+function that created it. Matching directly on the types remains available when
+a caller wants to keep a borrow inside one scope.
+
+Field names are compared case-insensitively (`field-name-equals`); field values
+are not. `fields-first` returns the first value of a name, `fields-all` every one
+of them in order, and `fields-equal` compares two sections as sequences, because
+RFC 9110 §5.3 is why a comparison that reordered them would call two different
+messages equal.
+
+## Strictness
+
+A parser's leniency is a security property, so it is written down:
+
+- the request line is `method SP target SP version` with exactly one SP between
+  the parts. RFC 9112 §3 permits splitting on any whitespace; this parser does
+  not, because two parsers that disagree about where a request line ends is what
+  request smuggling is made of;
+- a status line may omit the space after the code when the reason phrase is
+  empty (`HTTP/1.1 200`), which RFC 9112 §4's word-boundary leniency covers and
+  which clients in the wild send;
+- a bare CR or LF is refused unless `Limits.strict-crlf` is off;
+- obs-fold is replaced by a space, or refused when `Limits.reject-obs-fold` is
+  on, which are the two things RFC 9112 §5.2 allows a recipient to do;
+- only the `chunked` transfer coding is implemented. Any other final coding on a
+  request is refused, and on a response it makes the body close-delimited, which
+  is what RFC 9112 §6.3 would have it do.
+
+## CLI
+
+```sh
+slopium run -- --help
+slopium run -- --demo
+slopium run -- --file /path/to/message.http
+slopium run -- --request /path/to/request.http
+slopium run -- --response /path/to/response.http
+slopium run -- --bench
+```
+
+The benchmark uses `std:time:monotonic`, not a platform-specific `extern`.
+
+## Verify
+
+```sh
+slopium fmt --check
+slopium check --frozen
+slopium test --frozen
+slopium test --release --frozen
+```

@@ -1,0 +1,1019 @@
+;; Command-line interface and the test suite for httplop.
+;;
+;; The CLI is the same shape as `jsonlop`'s: no arguments runs a demonstration,
+;; `--file` reads a message from disk, `--bench` measures parsing and writing,
+;; `--help` says so. A message is read from a file rather than from an argument
+;; because an HTTP message is bytes with CRLFs in it and an argument cannot
+;; carry one.
+
+(take std:io println)
+(take std:fs read)
+(take std:process args-len arg)
+(take std:prelude Result Option)
+(take std:string equals concat from-i64 substring)
+(take std:test equal-text equal-i64)
+(take std:builder new write-str write-i64 build)
+(take std:time monotonic)
+
+(take lib Version Method RequestTarget TargetForm RequestLine StatusLine Field FieldList
+  Request Response Body ChunkedBody BodyPlan Head Message Parsed ParseError
+  ParseErrorKind FieldError Limits WriteError version-new version-major version-minor
+  version-text method-name target-new target-form target-raw target-form-name
+  request-line-new request-line-method request-line-target request-line-version
+  status-line-new status-line-status status-line-reason status-class default-reason
+  field-new fields-new fields-list fields-len fields-first fields-all request-new
+  request-line-of request-fields request-body response-new response-line-of
+  response-fields response-body body-text body-length body-equals chunked-chunks
+  chunked-trailers head-plan head-request-line error-kind-of error-message-of
+  error-offset-of error-line-of error-column-of limits-default plan-length
+  parse-request-head parse-head parse-body parse-request parse-response parse-message
+  write-request write-response write-request-checked write-response-checked field-append
+  field-set field-remove field-set-content-length respond-missing echo-request
+  serve-request is-token is-field-value is-digit is-hexdigit field-name-equals)
+
+(const bench-iterations 2000)
+(const mode-auto 0)
+(const mode-request 1)
+(const mode-response 2)
+(const sample-request
+  "GET /index.html?q=1 HTTP/1.1\r\nHost: example.com\r\nUser-Agent: httplop\r\nAccept: */*\r\n\r\n")
+
+; --- Error text ---
+
+(fn kind-text ((kind ParseErrorKind)) -> String
+  (match kind
+    ((ParseErrorKind:Incomplete) "incomplete")
+    ((ParseErrorKind:Syntax) "syntax")
+    ((ParseErrorKind:InvalidStartLine) "invalid-start-line")
+    ((ParseErrorKind:InvalidVersion) "invalid-version")
+    ((ParseErrorKind:InvalidStatus) "invalid-status")
+    ((ParseErrorKind:InvalidMethod) "invalid-method")
+    ((ParseErrorKind:InvalidTarget) "invalid-target")
+    ((ParseErrorKind:InvalidFieldName) "invalid-field-name")
+    ((ParseErrorKind:InvalidFieldValue) "invalid-field-value")
+    ((ParseErrorKind:InvalidContentLength) "invalid-content-length")
+    ((ParseErrorKind:UnsupportedTransferCoding) "unsupported-transfer-coding")
+    ((ParseErrorKind:ConflictingFraming) "conflicting-framing")
+    ((ParseErrorKind:LimitExceeded) "limit-exceeded")))
+
+(fn plan-text ((plan BodyPlan)) -> String
+  (match plan
+    ((BodyPlan:NoBody) "no-body")
+    ((BodyPlan:Fixed length) (concat &"fixed:" &(from-i64 length)))
+    ((BodyPlan:Chunked) "chunked")
+    ((BodyPlan:UntilClose) "until-close")))
+
+(fn write-error-text ((error &WriteError)) -> String
+  (match error
+    ((WriteError:InvalidFieldName name) (concat &"invalid field name " name))
+    ((WriteError:InvalidFieldValue name) (concat &"invalid field value for " name))
+    ((WriteError:InvalidMethod name) (concat &"invalid method " name))
+    ((WriteError:InvalidTarget text) (concat &"invalid target " text))
+    ((WriteError:InvalidStatus status)
+      (concat &"invalid status " &(from-i64 (clone status))))
+    ((WriteError:InvalidVersion text) (concat &"invalid version " text|)
+
+(fn field-error-text ((error &FieldError)) -> String
+  (match error
+    ((FieldError:InvalidName name) (concat &"invalid field name " name))
+    ((FieldError:InvalidValue name) (concat &"invalid value for " name|)
+
+; --- CLI ---
+
+(fn print-help () -> unit
+  (println &"httplop - HTTP/1.1 message parsing and serialization for Slopium")
+  (println &"")
+  (println &"Usage:")
+  (println &"  httplop --help                Show this help message")
+  (println
+    &"  httplop --demo                Parse and answer a sample request (default)")
+  (println &"  httplop --file <path>         Parse a message file, either kind")
+  (println &"  httplop --request <path>      Parse a message file as a request")
+  (println &"  httplop --response <path>     Parse a message file as a response")
+  (println &"  httplop --bench               Run the parsing benchmark"))
+
+(fn print-parse-error ((error &ParseError)) -> unit
+  (let mut out (new))
+  (write-str &mut out &"error: ")
+  (write-str &mut out &(kind-text (error-kind-of error)))
+  (write-str &mut out &" at byte ")
+  (write-i64 &mut out (error-offset-of error))
+  (write-str &mut out &", line ")
+  (write-i64 &mut out (error-line-of error))
+  (write-str &mut out &", column ")
+  (write-i64 &mut out (error-column-of error))
+  (write-str &mut out &": ")
+  (write-str &mut out &(error-message-of error))
+  (println &(build out)))
+
+(fn print-field-names ((fields &FieldList)) -> unit
+  (let entries (fields-list fields))
+  (let size (len &entries))
+  (let mut index 0)
+  (while (< index size)
+    (match (get-ref &entries index)
+      ((Field :name name :value value)
+        (println &(concat &"    " &(concat name &(concat &": " value))))))
+    (set index (+ index 1|)
+
+; A one-line-per-fact summary, so a demo run is readable even though the bytes
+; it parsed are not.
+(fn describe-request ((request &Request)) -> unit
+  (let line (request-line-of request))
+  (let target (request-line-target &line))
+  (println &(concat &"  method: " &(method-name &(request-line-method &line))))
+  (println &(concat &"  target: " &(target-raw &target)))
+  (println &(concat &"  target form: " &(target-form-name &target)))
+  (println &(concat &"  version: " &(version-text &(request-line-version &line))))
+  (let fields (request-fields request))
+  (println &(concat &"  fields: " &(from-i64 (fields-len &fields))))
+  (print-field-names &fields)
+  (let body (request-body request))
+  (println &(concat &(concat &"  body: " &(from-i64 (body-length &body))) &" bytes")))
+
+(fn describe-response ((response &Response)) -> unit
+  (let line (response-line-of response))
+  (let status (status-line-status &line))
+  (println
+    &(concat &(concat &(concat &"  status: " &(from-i64 status)) &" ")
+             &(status-line-reason &line)))
+  (println &(concat &"  class: " &(from-i64 (status-class status))))
+  (let fields (response-fields response))
+  (println &(concat &"  fields: " &(from-i64 (fields-len &fields))))
+  (print-field-names &fields)
+  (let body (response-body response))
+  (println &(concat &(concat &"  body: " &(from-i64 (body-length &body))) &" bytes")))
+
+(fn run-demo () -> i32
+  (println &"No arguments provided. Running the demonstration.")
+  (println &"")
+  (println &"A raw request:")
+  (println &sample-request)
+  (match (parse-request &sample-request &(limits-default))
+    ((Result:Err error)
+      (print-parse-error &error)
+      1)
+    ((Result:Ok request)
+      (describe-request &request)
+      (println &"")
+      (println &"Written back out:")
+      (let written (write-request &request))
+      (println &written)
+      (println
+        &(concat &"  round trip: "
+                 &(if (equals &written &sample-request) "identical" "different")))
+      (println &"")
+      (println &"The pipeline answering it end to end:")
+      (let answer (serve-request &sample-request &(limits-default) echo-request))
+      (println &answer)
+      (println &"")
+      (println &"A chunked response:")
+      (let chunked-raw
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX-Sum: 11\r\n\r\n")
+      (match (parse-response &chunked-raw &(limits-default))
+        ((Result:Err error)
+          (print-parse-error &error)
+          1)
+        ((Result:Ok response)
+          (let body (response-body &response))
+          (println &(concat &"  decoded body: " &(body-text &body)))
+          (match body
+            ((Body:Chunked chunked)
+              (let trailers (chunked-trailers &chunked))
+              (println
+                &(concat &"  chunks: " &(from-i64 (len &(chunked-chunks &chunked)))))
+              (println &(concat &"  trailers: " &(from-i64 (fields-len &trailers))))
+              (println &"Written back out:")
+              (println &(write-response &response))
+              0)
+            (_ (println &"  expected a chunked body")
+               1|)
+
+(fn benchmark-error ((message &String)) -> i32
+  (println &(concat &"Benchmark failed: " message))
+  1)
+
+(fn run-bench-from ((start i64)) -> i32
+  (let mut count 0)
+  (let mut failed false)
+  (let mut written-bytes 0)
+  (while (< count bench-iterations)
+    (match (parse-request &sample-request &(limits-default))
+      ((Result:Ok request)
+        (let written (write-request &request))
+        (set written-bytes (+ written-bytes (len &written))))
+      ((Result:Err _)
+        (set failed true)
+        (break)))
+    (set count (+ count 1)))
+  (if failed
+    (benchmark-error &"the sample request did not parse")
+    (match (monotonic)
+      ((Result:Err _) (benchmark-error &"the monotonic clock is unavailable"))
+      ((Result:Ok stop)
+        (let nanos (- stop start))
+        (let mut out (new))
+        (write-str &mut out &"Benchmark completed: ")
+        (write-i64 &mut out bench-iterations)
+        (write-str &mut out &" parse+write iterations in ")
+        (write-i64 &mut out (/ nanos 1000000))
+        (write-str &mut out &" ms (")
+        (write-i64 &mut out (/ (/ nanos bench-iterations) 1000))
+        (write-str &mut out &" us per iteration, ")
+        (write-i64 &mut out written-bytes)
+        (write-str &mut out &" bytes written)")
+        (println &(build out))
+        0|)
+
+(fn run-bench () -> i32
+  (println &"Running the HTTP parsing and writing benchmark...")
+  (match (monotonic)
+    ((Result:Err _) (benchmark-error &"the monotonic clock is unavailable"))
+    ((Result:Ok start) (run-bench-from start|)
+
+(fn parse-and-print ((content &String) (mode i64)) -> i32
+  (if (= mode mode-request)
+    (match (parse-request content &(limits-default))
+      ((Result:Err error)
+        (print-parse-error &error)
+        1)
+      ((Result:Ok request)
+        (describe-request &request)
+        0))
+    (if (= mode mode-response)
+      (match (parse-response content &(limits-default))
+        ((Result:Err error)
+          (print-parse-error &error)
+          1)
+        ((Result:Ok response)
+          (describe-response &response)
+          0))
+      (match (parse-message content &(limits-default))
+        ((Result:Err error)
+          (print-parse-error &error)
+          1)
+        ((Result:Ok message)
+          (match message
+            ((Message:RequestMessage request) (describe-request &request))
+            ((Message:ResponseMessage response) (describe-response &response)))
+          0|)
+
+(fn run-file ((index i64) (mode i64)) -> i32
+  (if (< (args-len) 2)
+    (do
+      (println &"Error: this option requires a file path argument")
+      1)
+    (match (arg index)
+      ((Option:None) 1)
+      ((Option:Some path)
+        (match (read &path)
+          ((Result:Ok content) (parse-and-print &content mode))
+          ((Result:Err _)
+            (println &(concat &"Failed to read file: " &path))
+            1|)
+
+(fn dispatch ((mode &String)) -> i32
+  (if (or (equals mode &"--help") (equals mode &"-h"))
+    (do
+      (print-help)
+      0)
+    (if (equals mode &"--bench")
+      (run-bench)
+      (if (equals mode &"--demo")
+        (run-demo)
+        (if (equals mode &"--request")
+          (run-file 1 mode-request)
+          (if (equals mode &"--response")
+            (run-file 1 mode-response)
+            (if (equals mode &"--file")
+              (run-file 1 mode-auto)
+              (do
+                (println &"Unknown argument. Use --help for usage instructions.")
+                1|)
+
+(fn main () -> i32
+  (if (<= (args-len) 0)
+    (run-demo)
+    (match (arg 0)
+      ((Option:Some mode) (dispatch &mode))
+      ((Option:None) (run-demo|)
+
+; --- Small helpers, shared by the CLI and the tests ---
+
+(fn status-of ((response &Response)) -> i64
+  (status-line-status &(response-line-of response)))
+
+(fn reason-of ((response &Response)) -> String
+  (status-line-reason &(response-line-of response)))
+
+(fn target-of ((request &Request)) -> String
+  (let line (request-line-of request))
+  (let target (request-line-target &line))
+  (target-raw &target))
+
+(fn first-value ((fields &FieldList) (name &String)) -> String
+  (match (fields-first fields name)
+    ((Option:Some value) value)
+    ((Option:None) "")))
+
+(fn contains-text ((text &String) (needle &String)) -> bool
+  (let width (len needle))
+  (let size (len text))
+  (if (> width size)
+    false
+    (do
+      (let mut index 0)
+      (let mut found false)
+      (while (and (<= (+ index width) size) (not found))
+        (when (equal-text &(substring text index (+ index width)) needle)
+          (set found true))
+        (set index (+ index 1)))
+      found)))
+
+; --- Test helpers ---
+;
+; The parser answers with a `Result`, and a test that unwrapped one directly
+; would spend most of its lines on the unwrapping. These pull a single fact out
+; of a raw message and answer `""` when it did not parse, which is the shape an
+; `equal-text` wants.
+
+(fn parsed-method ((raw &String)) -> String
+  (match (parse-request raw &(limits-default))
+    ((Result:Ok request)
+      (let line (request-line-of &request))
+      (method-name &(request-line-method &line)))
+    ((Result:Err _) "")))
+
+(fn parsed-target ((raw &String)) -> String
+  (match (parse-request raw &(limits-default))
+    ((Result:Ok request)
+      (let line (request-line-of &request))
+      (let target (request-line-target &line))
+      (target-raw &target))
+    ((Result:Err _) "")))
+
+(fn parsed-form ((raw &String)) -> String
+  (match (parse-request raw &(limits-default))
+    ((Result:Ok request)
+      (let line (request-line-of &request))
+      (let target (request-line-target &line))
+      (target-form-name &target))
+    ((Result:Err _) "")))
+
+(fn parsed-version ((raw &String)) -> String
+  (match (parse-request raw &(limits-default))
+    ((Result:Ok request)
+      (let line (request-line-of &request))
+      (version-text &(request-line-version &line)))
+    ((Result:Err _) "")))
+
+(fn parsed-field ((raw &String) (name &String)) -> String
+  (match (parse-request raw &(limits-default))
+    ((Result:Ok request)
+      (let fields (request-fields &request))
+      (first-value &fields name))
+    ((Result:Err _) "")))
+
+(fn parsed-fields-len ((raw &String)) -> i64
+  (match (parse-request raw &(limits-default))
+    ((Result:Ok request)
+      (let fields (request-fields &request))
+      (fields-len &fields))
+    ((Result:Err _) -1)))
+
+(fn parsed-body-text ((raw &String)) -> String
+  (match (parse-request raw &(limits-default))
+    ((Result:Ok request)
+      (let body (request-body &request))
+      (body-text &body))
+    ((Result:Err _) "")))
+
+(fn parsed-plan ((raw &String)) -> String
+  (match (parse-head raw &(limits-default))
+    ((Result:Ok head-parsed)
+      (match head-parsed
+        ((Parsed :value head :consumed _) (plan-text (head-plan &head)))))
+    ((Result:Err _) "")))
+
+(fn request-error ((raw &String)) -> String
+  (match (parse-request raw &(limits-default))
+    ((Result:Ok _) "")
+    ((Result:Err error) (kind-text (error-kind-of &error|)
+
+(fn response-error ((raw &String)) -> String
+  (match (parse-response raw &(limits-default))
+    ((Result:Ok _) "")
+    ((Result:Err error) (kind-text (error-kind-of &error|)
+
+; A request whose field section is the lines given, each without its CRLF, or
+; no field lines at all. The empty case is why this is not one `concat`.
+(fn request-with ((fields &String)) -> String
+  (let opening "GET / HTTP/1.1\r\n")
+  (if (= (len fields) 0)
+    (concat &opening &"\r\n")
+    (do
+      (let lines (concat &opening fields))
+      (concat &lines &"\r\n\r\n"|)
+
+(fn response-with ((fields &String)) -> String
+  (let opening "HTTP/1.1 200 OK\r\n")
+  (if (= (len fields) 0)
+    (concat &opening &"\r\n")
+    (do
+      (let lines (concat &opening fields))
+      (concat &lines &"\r\n\r\n"|)
+
+; A request with a `Content-Length` and a body, which is what most of the
+; framing tests need.
+(fn request-bodied ((length-text &String) (body &String) (extra &String)) -> String
+  (let opening "POST /submit HTTP/1.1\r\n")
+  (let head (concat &opening extra))
+  (let labeled (concat &head &"Content-Length: "))
+  (let sized (concat &labeled length-text))
+  (let ended (concat &sized &"\r\n\r\n"))
+  (concat &ended body))
+
+(fn tight-field-line-limits () -> Limits
+  (Limits :max-start-line 8192
+          :max-field-line 16
+          :max-field-count 100
+          :max-head-bytes 65536
+          :max-body-bytes 8_388_608
+          :max-chunk-size 1_048_576
+          :strict-crlf true
+          :reject-obs-fold false))
+
+(fn tight-field-count-limits () -> Limits
+  (Limits :max-start-line 8192
+          :max-field-line 8192
+          :max-field-count 2
+          :max-head-bytes 65536
+          :max-body-bytes 8_388_608
+          :max-chunk-size 1_048_576
+          :strict-crlf true
+          :reject-obs-fold false))
+
+(fn tight-body-limits () -> Limits
+  (Limits :max-start-line 8192
+          :max-field-line 8192
+          :max-field-count 100
+          :max-head-bytes 65536
+          :max-body-bytes 4
+          :max-chunk-size 1_048_576
+          :strict-crlf true
+          :reject-obs-fold false))
+
+(fn tight-chunk-limits () -> Limits
+  (Limits :max-start-line 8192
+          :max-field-line 8192
+          :max-field-count 100
+          :max-head-bytes 65536
+          :max-body-bytes 8_388_608
+          :max-chunk-size 4
+          :strict-crlf true
+          :reject-obs-fold false))
+
+(fn lenient-crlf-limits () -> Limits
+  (Limits :max-start-line 8192
+          :max-field-line 8192
+          :max-field-count 100
+          :max-head-bytes 65536
+          :max-body-bytes 8_388_608
+          :max-chunk-size 1_048_576
+          :strict-crlf false
+          :reject-obs-fold false))
+
+(fn strict-fold-limits () -> Limits
+  (Limits :max-start-line 8192
+          :max-field-line 8192
+          :max-field-count 100
+          :max-head-bytes 65536
+          :max-body-bytes 8_388_608
+          :max-chunk-size 1_048_576
+          :strict-crlf true
+          :reject-obs-fold true))
+
+; --- Start lines (RFC 9112 §3, §4) ---
+
+(test "parse a minimal request"
+  (let raw "GET / HTTP/1.1\r\n\r\n")
+  (and (equal-text &(parsed-method &raw) &"GET")
+    (and (equal-text &(parsed-target &raw) &"/")
+      (and (equal-text &(parsed-form &raw) &"origin")
+        (and (equal-text &(parsed-version &raw) &"HTTP/1.1")
+             (equal-i64 (parsed-fields-len &raw) 0|)
+
+(test "the standard methods are decoded and an unknown token is kept"
+  (and (equal-text &(parsed-method &"PATCH /x HTTP/1.1\r\n\r\n") &"PATCH")
+       (equal-text &(parsed-method &"PROPFIND /x HTTP/1.1\r\n\r\n") &"PROPFIND")))
+
+(test "the four target forms are classified"
+  (and (equal-text &(parsed-form &"GET /a/b HTTP/1.1\r\n\r\n") &"origin")
+    (and (equal-text &(parsed-form &"GET http://h/a HTTP/1.1\r\n\r\n") &"absolute")
+      (and (equal-text &(parsed-form &"CONNECT h:443 HTTP/1.1\r\n\r\n") &"authority")
+           (equal-text &(parsed-form &"OPTIONS * HTTP/1.1\r\n\r\n") &"asterisk"|)
+
+(test "a request line needs exactly one space between its parts"
+  (and (equal-text &(request-error &"GET / HTTP/1.1\r\n\r\n") &"")
+       (equal-text &(request-error &"GET  / HTTP/1.1\r\n\r\n") &"invalid-target")))
+
+(test "the version is exactly DIGIT.DIGIT"
+  (and (equal-text &(request-error &"GET / HTTP/1.10\r\n\r\n") &"invalid-version")
+    (and (equal-text &(request-error &"GET / HTTP/2\r\n\r\n") &"invalid-version")
+         (equal-text &(request-error &"GET / HTTP/1\r\n\r\n") &"invalid-version"|)
+
+(test "a bare LF is refused when CRLF is required"
+  (equal-text &(request-error &"GET / HTTP/1.1\n\n") &"invalid-start-line"))
+
+(test "a bare LF is accepted when CRLF is not required"
+  (match (parse-request &"GET / HTTP/1.1\nHost: a\n\n" &(lenient-crlf-limits))
+    ((Result:Ok request)
+      (equal-text &(first-value &(request-fields &request) &"host") &"a"))
+    ((Result:Err _) false)))
+
+(test "a status line parses its code and reason"
+  (let raw "HTTP/1.1 404 Not Found\r\n\r\n")
+  (match (parse-response &raw &(limits-default))
+    ((Result:Err _) false)
+    ((Result:Ok response)
+      (and (equal-i64 (status-of &response) 404)
+        (and (equal-text &(reason-of &response) &"Not Found")
+             (equal-i64 (status-class (status-of &response)) 4|)
+
+(test "a status line may omit the space before an empty reason"
+  (let raw "HTTP/1.1 204\r\n\r\n")
+  (match (parse-response &raw &(limits-default))
+    ((Result:Err _) false)
+    ((Result:Ok response)
+      (and (equal-i64 (status-of &response) 204)
+           (equal-text &(reason-of &response) &""|)
+
+(test "a status code is exactly three digits"
+  (and (equal-text &(response-error &"HTTP/1.1 20 OK\r\n\r\n") &"invalid-status")
+    (and
+      (equal-text &(response-error &"HTTP/1.1 2000 OK\r\n\r\n") &"invalid-start-line")
+      (equal-text &(response-error &"HTTP/1.1 OK\r\n\r\n") &"invalid-start-line"|)
+
+; --- Fields (RFC 9110 §5, RFC 9112 §5) ---
+
+(test "a field line parses its name and value"
+  (let raw (request-with &"Host: example.com\r\nAccept: */*"))
+  (and (equal-text &(parsed-field &raw &"host") &"example.com")
+    (and (equal-text &(parsed-field &raw &"HOST") &"example.com")
+         (equal-text &(parsed-field &raw &"accept") &"*/*"|)
+
+(test "a field value is trimmed of OWS"
+  (let raw (request-with &"Host:   example.com   "))
+  (equal-text &(parsed-field &raw &"host") &"example.com"))
+
+(test "a repeated field keeps every value in order"
+  (let raw (request-with &"X-Tag: one\r\nX-Tag: two"))
+  (match (parse-request &raw &(limits-default))
+    ((Result:Err _) false)
+    ((Result:Ok request)
+      (let fields (request-fields &request))
+      (let values (fields-all &fields &"x-tag"))
+      (and (equal-i64 (len &values) 2)
+        (and (equal-text (get-ref &values 0) &"one")
+             (equal-text (get-ref &values 1) &"two"|)
+
+(test "whitespace before the colon is refused"
+  (equal-text &(request-error &(request-with &"Host : example.com"))
+              &"invalid-field-name"))
+
+(test "a field name must be a token"
+  (equal-text &(request-error &(request-with &"Ho(st: x")) &"invalid-field-name"))
+
+(test "a field value may hold no control byte other than HTAB"
+  (and (equal-text &(request-error &(request-with &"X: a\x01b")) &"invalid-field-value")
+    (and
+      (equal-text &(request-error &(request-with &"X: a\x7fb")) &"invalid-field-value")
+      (and
+        (equal-text &(request-error &(request-with &"X: a\x00b"))
+                    &"invalid-field-value")
+        ; A CR ends the line before the value rule can see it, so that one is a
+        ; line-ending fault and not a value fault.
+        (equal-text &(request-error &(request-with &"X: a\x0db")) &"syntax"|)
+
+(test "an obs-fold is replaced by a space"
+  (let raw (request-with &"X-Long: one\r\n  two"))
+  (equal-text &(parsed-field &raw &"x-long") &"one two"))
+
+(test "an obs-fold is refused when the limits ask for it"
+  (match (parse-request &(request-with &"X-Long: one\r\n  two") &(strict-fold-limits))
+    ((Result:Ok _) false)
+    ((Result:Err error)
+      (equal-text &(kind-text (error-kind-of &error)) &"invalid-field-name"|)
+
+; --- Framing (RFC 9112 §6) ---
+
+(test "a request with no framing has no body"
+  (equal-text &(parsed-plan &"GET / HTTP/1.1\r\nHost: a\r\n\r\n") &"no-body"))
+
+(test "a response with no framing ends with the connection"
+  (equal-text &(parsed-plan &"HTTP/1.1 200 OK\r\nHost: a\r\n\r\n") &"until-close"))
+
+(test "Content-Length fixes the body"
+  (let raw (request-bodied &"5" &"hello" &""))
+  (and (equal-text &(parsed-plan &raw) &"fixed:5")
+       (equal-text &(parsed-body-text &raw) &"hello")))
+
+(test "a zero Content-Length is an empty body"
+  (let raw (request-bodied &"0" &"" &""))
+  (and (equal-text &(parsed-plan &raw) &"fixed:0")
+       (equal-text &(parsed-body-text &raw) &"")))
+
+(test "a Content-Length with a sign or a space is refused"
+  (and
+    (equal-text &(request-error &(request-bodied &"+5" &"hello" &""))
+                &"invalid-content-length")
+    (and
+      (equal-text &(request-error &(request-bodied &"-5" &"hello" &""))
+                  &"invalid-content-length")
+      (and
+        (equal-text &(request-error &(request-bodied &"0x5" &"hello" &""))
+                    &"invalid-content-length")
+        (equal-text &(request-error &(request-bodied &"5 5" &"hello" &""))
+                    &"invalid-content-length"|)
+
+(test "a repeated Content-Length must agree with itself"
+  (and
+    (equal-text &(parsed-plan &(request-with &"Content-Length: 5\r\nContent-Length: 5"))
+                &"fixed:5")
+    (equal-text
+      &(request-error &(request-with &"Content-Length: 5\r\nContent-Length: 6"))
+      &"invalid-content-length")))
+
+(test "Transfer-Encoding and Content-Length together are refused"
+  (equal-text
+    &(request-error &(request-bodied &"5" &"hello" &"Transfer-Encoding: chunked\r\n"))
+    &"conflicting-framing"))
+
+(test "chunked is the plan when it is the final coding"
+  (equal-text &(parsed-plan &(request-with &"Transfer-Encoding: chunked")) &"chunked"))
+
+(test "a request whose final coding is not chunked is refused"
+  (equal-text &(request-error &(request-with &"Transfer-Encoding: gzip"))
+              &"unsupported-transfer-coding"))
+
+(test "a response whose final coding is not chunked ends with the connection"
+  (equal-text &(parsed-plan &(response-with &"Transfer-Encoding: gzip"))
+              &"until-close"))
+
+(test "the chunked coding must be the only one"
+  (equal-text &(request-error &(request-with &"Transfer-Encoding: gzip, chunked"))
+              &"unsupported-transfer-coding"))
+
+(test "chunked decodes sizes, data and the trailer section"
+  (let raw
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX-Sum: 11\r\n\r\n")
+  (match (parse-response &raw &(limits-default))
+    ((Result:Err _) false)
+    ((Result:Ok response)
+      (let body (response-body &response))
+      (and (equal-text &(body-text &body) &"hello world")
+        (and (equal-i64 (body-length &body) 11)
+          (match body
+            ((Body:Chunked chunked)
+              (let trailers (chunked-trailers &chunked))
+              (and (equal-i64 (len &(chunked-chunks &chunked)) 2)
+                (and (equal-i64 (fields-len &trailers) 1)
+                     (equal-text &(first-value &trailers &"x-sum") &"11"))))
+            (_ false|)
+
+(test "a chunk extension is ignored and its shape is checked"
+  (let raw
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;name=value\r\nhello\r\n0\r\n\r\n")
+  (match (parse-response &raw &(limits-default))
+    ((Result:Err _) false)
+    ((Result:Ok response)
+      (equal-text &(body-text &(response-body &response)) &"hello"|)
+
+(test "a chunk size is hexadecimal"
+  (let raw
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1f\r\n0123456789abcdef0123456789abcde\r\n0\r\n\r\n")
+  (match (parse-response &raw &(limits-default))
+    ((Result:Err _) false)
+    ((Result:Ok response) (equal-i64 (body-length &(response-body &response)) 31|)
+
+(test "a chunk's data is followed by CRLF"
+  (let raw "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n")
+  (equal-text &(response-error &raw) &"syntax"))
+
+; --- Limits ---
+
+(test "a field line longer than the limit is refused"
+  (match (parse-request &(request-with &"X-Long: aaaaaaaaaaaaaaaaaaaa")
+                        &(tight-field-line-limits))
+    ((Result:Ok _) false)
+    ((Result:Err error)
+      (equal-text &(kind-text (error-kind-of &error)) &"limit-exceeded"|)
+
+(test "too many field lines are refused"
+  (match (parse-request &(request-with &"A: 1\r\nB: 2\r\nC: 3")
+                        &(tight-field-count-limits))
+    ((Result:Ok _) false)
+    ((Result:Err error)
+      (equal-text &(kind-text (error-kind-of &error)) &"limit-exceeded"|)
+
+(test "a body larger than the limit is refused"
+  (match (parse-request &(request-bodied &"5" &"hello" &"") &(tight-body-limits))
+    ((Result:Ok _) false)
+    ((Result:Err error)
+      (equal-text &(kind-text (error-kind-of &error)) &"limit-exceeded"|)
+
+(test "a chunk larger than the limit is refused"
+  (let raw
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+  (match (parse-response &raw &(tight-chunk-limits))
+    ((Result:Ok _) false)
+    ((Result:Err error)
+      (equal-text &(kind-text (error-kind-of &error)) &"limit-exceeded"|)
+
+; --- Streaming: partial input and the head/body split ---
+
+(test "a partial start line is incomplete, not invalid"
+  (and (equal-text &(request-error &"GET / HTT") &"incomplete")
+    (and (equal-text &(request-error &"") &"incomplete")
+      (and (equal-text &(request-error &"GET / HTTP/1.1\r\nHost: a\r\n") &"incomplete")
+        (equal-text &(request-error &"GET / HTTP/1.1\r\nHost: a\r\nX: y")
+                    &"incomplete"|)
+
+(test "a partial body is incomplete"
+  (equal-text &(request-error &"POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc")
+              &"incomplete"))
+
+(test "a head says where the body starts"
+  (let raw "POST /p HTTP/1.1\r\nContent-Length: 4\r\n\r\nbody")
+  (match (parse-request-head &raw &(limits-default))
+    ((Result:Err _) false)
+    ((Result:Ok head-parsed)
+      (match head-parsed
+        ((Parsed :value head :consumed used)
+          (let rest (substring &raw used (len &raw)))
+          (match (parse-body &head &rest &(limits-default))
+            ((Result:Err _) false)
+            ((Result:Ok body-parsed)
+              (match body-parsed
+                ((Parsed :value body :consumed eaten)
+                  (and (equal-text &(body-text &body) &"body")
+                       (equal-i64 eaten 4|)
+
+(test "two pipelined requests come out of one buffer"
+  (let raw "GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: b\r\n\r\n")
+  (match (parse-head &raw &(limits-default))
+    ((Result:Err _) false)
+    ((Result:Ok head-parsed)
+      (match head-parsed
+        ((Parsed :value head :consumed used)
+          (let rest (substring &raw used (len &raw)))
+          (and (equal-text &(substring &rest 0 3) &"GET")
+            (match (parse-request &rest &(limits-default))
+              ((Result:Err _) false)
+              ((Result:Ok second) (equal-text &(target-of &second) &"/b"|)
+
+(test "parse-message tells a request from a response"
+  (and
+    (match (parse-message &"GET / HTTP/1.1\r\n\r\n" &(limits-default))
+      ((Result:Ok message)
+        (match message
+          ((Message:RequestMessage _) true)
+          ((Message:ResponseMessage _) false)))
+      ((Result:Err _) false))
+    (match (parse-message &"HTTP/1.1 200 OK\r\n\r\n" &(limits-default))
+      ((Result:Ok message)
+        (match message
+          ((Message:RequestMessage _) false)
+          ((Message:ResponseMessage _) true)))
+      ((Result:Err _) false|)
+
+(test "a response parser refuses a request, and a request parser a status line"
+  (and (equal-text &(response-error &"GET / HTTP/1.1\r\n\r\n") &"invalid-version")
+    ; `HTTP/1.1` is not a token — a slash is not a tchar — so a status line
+    ; read as a request line fails at the method. That is also why the five
+    ; bytes of `HTTP/` are enough for `parse-head` to tell the two apart.
+    (equal-text &(request-error &"HTTP/1.1 200 OK\r\n\r\n") &"invalid-method")))
+
+(test "a head hands out its start line, so a server can route on it"
+  (let raw "GET /a?b=1 HTTP/1.1\r\nHost: a\r\n\r\n")
+  (match (parse-head &raw &(limits-default))
+    ((Result:Err _) false)
+    ((Result:Ok head-parsed)
+      (match head-parsed
+        ((Parsed :value head :consumed _)
+          (match (head-request-line &head)
+            ((Option:Some line)
+              (and (equal-text &(method-name &(request-line-method &line)) &"GET")
+                   (equal-text &(target-raw &(request-line-target &line)) &"/a?b=1")))
+            ((Option:None) false|)
+
+; --- Serialization ---
+
+(test "a request round trips byte for byte"
+  (let raw "GET /index.html?q=1 HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n")
+  (match (parse-request &raw &(limits-default))
+    ((Result:Err _) false)
+    ((Result:Ok request) (equal-text &(write-request &request) &raw|)
+
+(test "a response round trips byte for byte"
+  (let raw "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+  (match (parse-response &raw &(limits-default))
+    ((Result:Err _) false)
+    ((Result:Ok response) (equal-text &(write-response &response) &raw|)
+
+(test "a body round trips through the bytes"
+  (let raw (request-bodied &"5" &"hello" &""))
+  (match (parse-request &raw &(limits-default))
+    ((Result:Err _) false)
+    ((Result:Ok request)
+      (let written (write-request &request))
+      (match (parse-request &written &(limits-default))
+        ((Result:Err _) false)
+        ((Result:Ok again)
+          (and (equal-text &written &raw)
+               (body-equals &(request-body &request) &(request-body &again|)
+
+(test "a chunked response round trips through the bytes"
+  (let raw
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX-Sum: 11\r\n\r\n")
+  (match (parse-response &raw &(limits-default))
+    ((Result:Err _) false)
+    ((Result:Ok response)
+      (let written (write-response &response))
+      (match (parse-response &written &(limits-default))
+        ((Result:Err _) false)
+        ((Result:Ok again)
+          (and (equal-text &written &raw)
+               (body-equals &(response-body &response) &(response-body &again|)
+
+(test "an empty chunked body writes the last chunk alone"
+  (let raw "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+  (match (parse-response &raw &(limits-default))
+    ((Result:Err _) false)
+    ((Result:Ok response) (equal-text &(write-response &response) &raw|)
+
+(test "the checked writer accepts a message the builder built"
+  (let mut fields (fields-new))
+  (match (field-append &mut fields "Content-Type" "text/plain")
+    ((Result:Err _) false)
+    ((Result:Ok _)
+      (match (field-set-content-length &mut fields 5)
+        ((Result:Err _) false)
+        ((Result:Ok _)
+          (let line
+            (request-line-new (Method:Post)
+                              (target-new (TargetForm:Origin) "/submit")
+                              (version-new 1 1)))
+          (let request (request-new line fields (Body:Bytes "hello")))
+          (match (write-request-checked &request)
+            ((Result:Err _) false)
+            ((Result:Ok written)
+              (equal-text &written
+                &"POST /submit HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello"|)
+
+(test "the checked writer refuses a field value with a CR in it"
+  (let entries (list (field-new "X-Bad" "a\rb")))
+  (let request
+    (request-new
+      (request-line-new (Method:Post)
+                        (target-new (TargetForm:Origin) "/")
+                        (version-new 1 1))
+      (FieldList :fields entries)
+      (Body:None)))
+  (match (write-request-checked &request)
+    ((Result:Err error)
+      (equal-text &(write-error-text &error) &"invalid field value for X-Bad"))
+    ((Result:Ok _) false)))
+
+(test "the checked writer refuses a field name that is not a token"
+  (let entries (list (field-new "Bad Name" "x")))
+  (let request
+    (request-new
+      (request-line-new (Method:Get)
+                        (target-new (TargetForm:Origin) "/")
+                        (version-new 1 1))
+      (FieldList :fields entries)
+      (Body:None)))
+  (match (write-request-checked &request)
+    ((Result:Err error)
+      (equal-text &(write-error-text &error) &"invalid field name Bad Name"))
+    ((Result:Ok _) false)))
+
+(test "the checked writer refuses a status that is not three digits"
+  (let response
+    (response-new (status-line-new (version-new 1 1) 42 "") (fields-new) (Body:None)))
+  (match (write-response-checked &response)
+    ((Result:Err error) (equal-text &(write-error-text &error) &"invalid status 42"))
+    ((Result:Ok _) false)))
+
+(test "a target with a space in it cannot be written checked"
+  (let request
+    (request-new
+      (request-line-new (Method:Get)
+                        (target-new (TargetForm:Origin) "/a b")
+                        (version-new 1 1))
+      (fields-new)
+      (Body:None)))
+  (match (write-request-checked &request)
+    ((Result:Err error) (equal-text &(write-error-text &error) &"invalid target /a b"))
+    ((Result:Ok _) false)))
+
+; --- The builder ---
+
+(test "the builder refuses an invalid name without changing the list"
+  (let mut fields (fields-new))
+  (match (field-append &mut fields "Good" "1")
+    ((Result:Ok _)
+      (match (field-append &mut fields "Bad Name" "2")
+        ((Result:Err _) (equal-i64 (fields-len &fields) 1))
+        ((Result:Ok _) false)))
+    ((Result:Err _) false)))
+
+(test "field-set replaces every duplicate, whatever its case"
+  (let mut fields (fields-new))
+  (match (field-append &mut fields "X-Tag" "one")
+    ((Result:Ok _)
+      (match (field-append &mut fields "x-tag" "two")
+        ((Result:Ok _)
+          (match (field-set &mut fields "X-Tag" "three")
+            ((Result:Ok _)
+              (and (equal-i64 (fields-len &fields) 1)
+                (and (equal-text &(first-value &fields &"x-tag") &"three")
+                     (equal-text &(first-value &fields &"X-TAG") &"three"))))
+            ((Result:Err _) false)))
+        ((Result:Err _) false)))
+    ((Result:Err _) false)))
+
+(test "field-remove drops every field of that name"
+  (let mut fields (fields-new))
+  (match (field-append &mut fields "X-Tag" "one")
+    ((Result:Ok _)
+      (match (field-append &mut fields "X-Other" "keep")
+        ((Result:Ok _)
+          (do
+            (field-remove &mut fields &"x-tag")
+            (and (equal-i64 (fields-len &fields) 1)
+                 (equal-text &(first-value &fields &"x-other") &"keep"))))
+        ((Result:Err _) false)))
+    ((Result:Err _) false)))
+
+(test "the response builder writes the length and the default reason"
+  (let mut fields (fields-new))
+  (match (field-set-content-length &mut fields 3)
+    ((Result:Err _) false)
+    ((Result:Ok _)
+      (let response
+        (response-new (status-line-new (version-new 1 1) 404 (default-reason 404))
+                      fields
+                      (Body:Bytes "no!")))
+      (equal-text &(write-response &response)
+                  &"HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\n\r\nno!"|)
+
+; --- The pipeline ---
+
+(test "serve-request answers a well formed request"
+  (let raw "GET /hi HTTP/1.1\r\nHost: a\r\n\r\n")
+  (let answer (serve-request &raw &(limits-default) echo-request))
+  (equal-text &answer &"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nGET /hi"))
+
+(test "serve-request answers a malformed request with 400"
+  (let raw "GET / HTTP/1.1\r\nHost : a\r\n\r\n")
+  (let answer (serve-request &raw &(limits-default) echo-request))
+  (and (contains-text &answer &"400 Bad Request")
+       (contains-text &answer &"malformed request")))
+
+(test "respond-missing keeps the parser's reason in the body"
+  (match (parse-request &"GET / HTTP/1.1\r\nHost : a\r\n\r\n" &(limits-default))
+    ((Result:Ok _) false)
+    ((Result:Err error)
+      (let response (respond-missing &error))
+      (contains-text &(body-text &(response-body &response)) &"malformed request"|)
+
+; --- The data model on its own ---
+
+(test "field names compare case-insensitively and values do not"
+  (and (field-name-equals &"Content-Length" &"content-length")
+       (and (not (field-name-equals &"a" &"b")) (not (equals &"One" &"one"|)
+
+(test "the grammar predicates match the RFC"
+  (and (is-token &"Content-Length")
+    (and (not (is-token &"Content Length"))
+      (and (is-field-value &"a b\tc")
+        (and (not (is-field-value &"a\rb"))
+             (and (is-digit 48) (and (not (is-digit 47)) (is-hexdigit 102|)
+
+(test "a version knows its major and its minor"
+  (let version (version-new 1 1))
+  (and (equal-i64 (version-major &version) 1)
+    (and (equal-i64 (version-minor &version) 1)
+         (equal-text &(version-text &version) &"HTTP/1.1"|)
+
+(test "default reasons cover the common codes and stop at the others"
+  (and (equal-text &(default-reason 200) &"OK")
+    (and (equal-text &(default-reason 404) &"Not Found")
+      (and (equal-text &(default-reason 418) &"") (equal-i64 (status-class 503) 5|)
+
+(test "a plan says how long the body is when it can"
+  (match (plan-length &(BodyPlan:Fixed 12))
+    ((Option:Some length) (equal-i64 length 12))
+    ((Option:None) false)))

@@ -1,0 +1,190 @@
+;; Message framing: how much body follows the head (RFC 9112 §6).
+;;
+;; The rules here are the ones that decide whether a body is present at all,
+;; how long it is, and whether it is chunked or ends when the connection does.
+;; They are a separate module because they are the part of HTTP that a proxy
+;; gets wrong, and because they are pure: nothing here reads the source, so
+;; nothing here can be positional. The parser re-anchors a framing error to the
+;; field section it came from (`reanchor` in `http:parser`), which is the one
+;; place that knows where the fields were.
+;;
+;; The two rules that matter most:
+;;
+;;   - `Transfer-Encoding` and `Content-Length` in one message is a request
+;;     smuggling attempt, and RFC 9112 §6.1 tells a recipient to treat it as an
+;;     error. It is one here, for requests and responses alike;
+;;   - a `Content-Length` is 1*DIGIT, so `+5`, `-5`, `5 ` and `0x5` are all
+;;     refused. A negative or oversized length is how a parser is made to read
+;;     somebody else's message off the wire.
+
+(take std:prelude Result Option)
+(take std:string equals byte-at substring)
+(take std:builder new write-str build)
+(take http:types FieldList BodyPlan Limits ParseError ParseErrorKind fields-all
+  empty-strings text-equals-insensitive is-digit trim-ows limits-max-body-bytes
+  error-new)
+
+(export plan-of content-length-text transfer-coding-text parse-decimal plan-length
+  split-codings join-comma framing-error)
+
+; The combined value of every field of that name, comma-joined, per RFC 9110
+; §5.2: a field section may split one field over several lines, and reading
+; them together is what makes the split invisible.
+(fn combined-text ((fields &FieldList) (name &String)) -> (Option String)
+  (let parts (fields-all fields name))
+  (if (= (len &parts) 0) (Option:None) (Option:Some (join-comma &parts|)
+
+(fn content-length-text ((fields &FieldList)) -> (Option String)
+  (combined-text fields &"content-length"))
+
+(fn transfer-coding-text ((fields &FieldList)) -> (Option String)
+  (combined-text fields &"transfer-encoding"))
+
+; A parse error with no position. A framing fault is a fact about two fields
+; taken together, so there is no single byte to point at; the parser puts the
+; field section's own position on it before it reaches a caller.
+(fn framing-error ((kind ParseErrorKind) (message String)) -> ParseError
+  (error-new kind message 0 0 0))
+
+; 1*DIGIT as an `i64`, or none. At most 18 digits are accepted, which keeps
+; every accepted value below 2^63 and so keeps the accumulation from trapping
+; on overflow — arithmetic traps in this language, and a `Content-Length` is
+; attacker-controlled text.
+(fn parse-decimal ((text &String)) -> (Option i64)
+  (let size (len text))
+  (if (= size 0)
+    (Option:None)
+    (if (> size 18)
+      (Option:None)
+      (do
+        (let mut index 0)
+        (let mut total 0)
+        (let mut ok true)
+        (while (< index size)
+          (let byte (byte-at text index))
+          (when (not (is-digit byte))
+            (set ok false)
+            (break))
+          (set total (+ (* total 10) (- byte 48)))
+          (set index (+ index 1)))
+        (if ok (Option:Some total) (Option:None|)
+
+; Split on commas and trim each element, which is how a list-valued field and
+; a repeated field both arrive once they have been combined.
+(fn split-codings ((text &String)) -> (List String)
+  (let mut parts (empty-strings))
+  (let size (len text))
+  (let mut start 0)
+  (let mut index 0)
+  (loop
+    (if (>= index size)
+      (do
+        (push &mut parts (trim-ows &(substring text start size)))
+        (break))
+      (when (= (byte-at text index) 44)
+        (push &mut parts (trim-ows &(substring text start index)))
+        (set start (+ index 1))))
+    (set index (+ index 1)))
+  parts)
+
+(fn join-comma ((parts &(List String))) -> String
+  (let mut out (new))
+  (let size (len parts))
+  (let mut index 0)
+  (while (< index size)
+    (when (> index 0)
+      (write-str &mut out &", "))
+    (write-str &mut out (get-ref parts index))
+    (set index (+ index 1)))
+  (build out))
+
+; The plan, from the field section alone (RFC 9112 §6.3).
+(fn plan-of ((fields &FieldList) (is-request bool) (limits &Limits))
+  -> (Result BodyPlan ParseError)
+  (let coding (transfer-coding-text fields))
+  (let length-text (content-length-text fields))
+  (match coding
+    ((Option:Some text)
+      (match length-text
+        ((Option:Some _)
+          (Result:Err
+            (framing-error (ParseErrorKind:ConflictingFraming)
+              "Transfer-Encoding and Content-Length are both present")))
+        ((Option:None) (plan-with-coding text is-request limits))))
+    ((Option:None)
+      (match length-text
+        ((Option:Some text) (plan-with-length text limits))
+        ((Option:None)
+          ; A request with neither has no body; a response with neither ends
+          ; with the connection.
+          (if is-request
+            (Result:Ok (BodyPlan:NoBody))
+            (Result:Ok (BodyPlan:UntilClose|)
+
+(fn plan-with-coding ((text String) (is-request bool) (limits &Limits))
+  -> (Result BodyPlan ParseError)
+  (let trimmed (trim-ows &text))
+  (if (= (len &trimmed) 0)
+    (Result:Err (framing-error (ParseErrorKind:Syntax) "Transfer-Encoding is empty"))
+    (do
+      (let codings (split-codings &trimmed))
+      (let count (len &codings))
+      (let last (get-ref &codings (- count 1)))
+      (if (text-equals-insensitive last &"chunked")
+        (if (= count 1)
+          (Result:Ok (BodyPlan:Chunked))
+          ; RFC 9112 §6.1 allows the chunked coding to be the outermost of
+          ; several; a coding under it would have to be undone first, and this
+          ; library implements none, so it says so instead of guessing.
+          (Result:Err
+            (framing-error (ParseErrorKind:UnsupportedTransferCoding)
+              "a transfer coding before chunked is not supported")))
+        (if is-request
+          (Result:Err
+            (framing-error (ParseErrorKind:UnsupportedTransferCoding)
+              "the final transfer coding of a request must be chunked"))
+          ; RFC 9112 §6.3: a response whose final coding is not chunked has no
+          ; other way to say where it ends, so it ends with the connection.
+          (Result:Ok (BodyPlan:UntilClose|)
+
+(fn plan-with-length ((text String) (limits &Limits)) -> (Result BodyPlan ParseError)
+  (let parts (split-codings &text))
+  (let count (len &parts))
+  (if (= count 0)
+    (invalid-length)
+    (do
+      (let first (get-ref &parts 0))
+      (let mut agree true)
+      (let mut index 1)
+      (while (< index count)
+        (when (not (equals first (get-ref &parts index)))
+          (set agree false)
+          (break))
+        (set index (+ index 1)))
+      (if (not agree)
+        (Result:Err
+          (framing-error (ParseErrorKind:InvalidContentLength)
+            "Content-Length values disagree"))
+        (match (parse-decimal first)
+          ((Option:None) (invalid-length))
+          ((Option:Some length)
+            (if (> length (limits-max-body-bytes limits))
+              (Result:Err
+                (framing-error (ParseErrorKind:LimitExceeded)
+                  "Content-Length exceeds the configured body limit"))
+              (Result:Ok (BodyPlan:Fixed length|)
+
+(fn invalid-length () -> (Result BodyPlan ParseError)
+  (Result:Err
+    (framing-error (ParseErrorKind:InvalidContentLength)
+      "Content-Length must be a decimal count")))
+
+; How much body a plan asks for, when that is a number. A chunked body and a
+; close-delimited body have no answer before they have been read, and `None`
+; is that answer — a reader loops on `parse-body` instead of on a length.
+(fn plan-length ((plan &BodyPlan)) -> (Option i64)
+  (match plan
+    ((BodyPlan:NoBody) (Option:Some 0))
+    ((BodyPlan:Fixed length) (Option:Some (clone length)))
+    ((BodyPlan:Chunked) (Option:None))
+    ((BodyPlan:UntilClose) (Option:None|)
