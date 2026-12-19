@@ -17,7 +17,10 @@ later without this package changing.
   and obs-fold either replaced by a space (RFC 9112 §5.2) or refused.
 - Message framing per RFC 9112 §6: `Content-Length`, `Transfer-Encoding`,
   the chunked transfer coding, the trailer section, and close-delimited
-  responses.
+  responses. Response framing also applies RFC 9112 §6.3's status and method
+  rules: `1xx`, `204`, `304`, any response to `HEAD`, and a `2xx` response to
+  `CONNECT` always end at the head with `BodyPlan:NoBody` whatever the framing
+  fields say, and the bytes after the head stay unconsumed.
 - The rules that stop request smuggling: `Transfer-Encoding` and
   `Content-Length` in one message is an error; a `Content-Length` that is not
   1*DIGIT, or that disagrees with itself, is an error.
@@ -26,18 +29,28 @@ later without this package changing.
 - `Limits`: a ceiling on the start line, a field line, the field count, the
   head, the body and a single chunk. Every one of them is the caller's to
   lower, and a parser with no ceiling is a denial of service waiting for a
-  caller.
+  caller. `max-body-bytes` is enforced on fixed-length, chunked and
+  close-delimited (`UntilClose`) bodies alike, and `max-head-bytes` is measured
+  against the complete head or the trailer section it bounds — never
+  against an absolute offset in the buffer, so a large chunked body does not
+  count against its trailer section.
 - A serializer with an unchecked and a checked entry point, and a builder that
   refuses a field name or value that could split a header in two.
 - Linear output construction through Slopium's `std:builder`.
 
-## Install
+## Source and release status
 
-```toml
-[dependencies]
-std = { toolchain = true }
-httplop = { git = "https://github.com/keepinfov/httplop.git", tag = "v0.1.0" }
-```
+The canonical repository is
+[keepinfov/httplop](https://github.com/keepinfov/httplop). The manifest version
+`0.1.0` is not evidence that a corresponding Git tag has been published. This
+working tree, including method-aware response parsing and the limit fixes,
+is unreleased; no installable source revision or release tag is advertised yet.
+
+Once reviewed source is published, depend on a full commit containing the
+required API and let `Slopium.lock` retain its identity and package checksum.
+Until then, the examples below describe the checked-out source, not a released
+package. Do not substitute a machine-local path or an unverified tag in a
+reproducible consumer or published installation recipe.
 
 ## Parse a request
 
@@ -94,6 +107,43 @@ head and the body are separate, which is the whole reason `BodyPlan` exists:
 buffer drops that prefix and keeps the rest — which is what makes pipelined
 requests work, and what `decode-chunked` uses to stop exactly at the end of a
 chunked body and no further.
+
+## Parse a response
+
+A response's framing depends on its status code and on the method of the
+request it answers (RFC 9112 §6.3), so the method-aware entry points take the
+`&Method`:
+
+```lisp
+(take httplop:lib Method parse-response-head-for parse-response-for
+  parse-response-head parse-response response-body-plan-for response-body-plan)
+(take std:prelude Result Option)
+
+;; The full rule, with the request method in hand:
+;;   - 1xx (100-199), 204 and 304 responses have no body, whatever their
+;;     Content-Length or Transfer-Encoding headers say;
+;;   - a response to HEAD has no body, whatever its framing headers say;
+;;   - a 2xx response to CONNECT has no HTTP message body; the bytes after the
+;;     head are tunnel bytes and are left unconsumed for the caller;
+;;   - every other response is framed from its fields alone.
+;;
+;; parse-response-head-for returns Parsed Head with the BodyPlan;
+;; parse-response-for returns the whole Response (Body:None for the cases
+;; above). Both leave the buffer's following bytes untouched.
+;;
+;; parse-response-head and parse-response stay backwards-compatible and have no
+;; method context: they still enforce the status rules (1xx, 204, 304), but
+;; cannot apply the HEAD or CONNECT rule without a method.
+;;
+;; response-body-plan-for (status, &Method, fields, limits) computes the same
+;; plan on its own; response-body-plan (status, fields, limits) is the
+;; status-only rule.
+```
+
+For a `2xx` response to `CONNECT`, `BodyPlan:NoBody` means there is no HTTP
+body — the connection has become a tunnel at the head's `consumed` offset, and
+the tunnel bytes that follow belong to the caller. Non-2xx responses to
+`CONNECT` are framed normally, so their error body still parses.
 
 ## Build and serialize
 
@@ -182,7 +232,15 @@ A parser's leniency is a security property, so it is written down:
   on, which are the two things RFC 9112 §5.2 allows a recipient to do;
 - only the `chunked` transfer coding is implemented. Any other final coding on a
   request is refused, and on a response it makes the body close-delimited, which
-  is what RFC 9112 §6.3 would have it do.
+  is what RFC 9112 §6.3 would have it do;
+- a response whose status or request method forbids a body is terminated by the
+  head before its framing fields are read: `1xx`, `204` and `304` responses, any
+  response to `HEAD`, and a `2xx` response to `CONNECT` never read body bytes,
+  even when `Content-Length` or `Transfer-Encoding` is present;
+- `max-body-bytes` bounds a close-delimited response body as well as fixed and
+  chunked ones, and `max-head-bytes` bounds the complete head (start line, fields
+  and terminating empty line) and each trailer section (including its empty
+  terminator) by that section's own size rather than its place in the buffer.
 
 ## CLI
 
