@@ -26,10 +26,12 @@
   response-fields response-body body-text body-length body-equals chunked-chunks
   chunked-trailers head-plan head-request-line error-kind-of error-message-of
   error-offset-of error-line-of error-column-of limits-default plan-length
-  parse-request-head parse-head parse-body parse-request parse-response parse-message
-  write-request write-response write-request-checked write-response-checked field-append
-  field-set field-remove field-set-content-length respond-missing echo-request
-  serve-request is-token is-field-value is-digit is-hexdigit field-name-equals)
+  parse-request-head parse-response-head parse-response-head-for parse-head parse-body
+  parse-request parse-response parse-response-for parse-message response-body-plan
+  response-body-plan-for write-request write-response write-request-checked
+  write-response-checked field-append field-set field-remove field-set-content-length
+  respond-missing echo-request serve-request is-token is-field-value is-digit
+  is-hexdigit field-name-equals decode-chunked)
 
 (const bench-iterations 2000)
 (const mode-auto 0)
@@ -395,6 +397,77 @@
         ((Parsed :value head :consumed _) (plan-text (head-plan &head)))))
     ((Result:Err _) "")))
 
+(fn body-kind-text ((body &Body)) -> String
+  (match body
+    ((Body:None) "none")
+    ((Body:Bytes _) "bytes")
+    ((Body:Chunked _) "chunked")
+    ((Body:CloseDelimited _) "close")))
+
+(fn parsed-response-kind ((raw &String)) -> String
+  (match (parse-response raw &(limits-default))
+    ((Result:Ok response) (body-kind-text &(response-body &response)))
+    ((Result:Err _) "error")))
+
+(fn response-plan-for-text ((method &Method) (raw &String) (limits &Limits)) -> String
+  (match (parse-response-head-for method raw limits)
+    ((Result:Ok head-parsed)
+      (match head-parsed
+        ((Parsed :value head :consumed _) (plan-text (head-plan &head)))))
+    ((Result:Err _) "error")))
+
+(fn response-consumed-for ((method &Method) (raw &String) (limits &Limits)) -> i64
+  (match (parse-response-head-for method raw limits)
+    ((Result:Ok head-parsed)
+      (match head-parsed
+        ((Parsed :value head :consumed head-bytes)
+          (let rest (substring raw head-bytes (len raw)))
+          (match (parse-body &head &rest limits)
+            ((Result:Ok body-parsed)
+              (match body-parsed
+                ((Parsed :value _ :consumed body-bytes) (+ head-bytes body-bytes))))
+            ((Result:Err _) -1)))))
+    ((Result:Err _) -1)))
+
+(fn response-body-kind-for ((method &Method) (raw &String) (limits &Limits)) -> String
+  (match (parse-response-head-for method raw limits)
+    ((Result:Ok head-parsed)
+      (match head-parsed
+        ((Parsed :value head :consumed head-bytes)
+          (let rest (substring raw head-bytes (len raw)))
+          (match (parse-body &head &rest limits)
+            ((Result:Ok body-parsed)
+              (match body-parsed
+                ((Parsed :value body :consumed _) (body-kind-text &body))))
+            ((Result:Err _) "error")))))
+    ((Result:Err _) "error")))
+
+(fn response-remainder-for ((method &Method) (raw &String) (limits &Limits)) -> String
+  (match (parse-response-head-for method raw limits)
+    ((Result:Ok head-parsed)
+      (match head-parsed
+        ((Parsed :value head :consumed head-bytes)
+          (let rest (substring raw head-bytes (len raw)))
+          (match (parse-body &head &rest limits)
+            ((Result:Ok body-parsed)
+              (match body-parsed
+                ((Parsed :value _ :consumed body-bytes)
+                  (substring &rest body-bytes (len &rest)))))
+            ((Result:Err _) "")))))
+    ((Result:Err _) "")))
+
+(fn parsed-response-body-kind-for ((method &Method) (raw &String) (limits &Limits))
+  -> String
+  (match (parse-response-for method raw limits)
+    ((Result:Ok response) (body-kind-text &(response-body &response)))
+    ((Result:Err _) "error")))
+
+(fn parsed-response-body-text-for ((method &Method) (raw &String) (limits &Limits))
+  -> String
+  (match (parse-response-for method raw limits)
+    ((Result:Ok response) (body-text &(response-body &response)))
+    ((Result:Err _) "")))
+
 (fn request-error ((raw &String)) -> String
   (match (parse-request raw &(limits-default))
     ((Result:Ok _) "")
@@ -699,6 +772,291 @@
 (test "a chunk's data is followed by CRLF"
   (let raw "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n")
   (equal-text &(response-error &raw) &"syntax"))
+
+; --- Response framing by status and method (RFC 9112 §6.3) ---
+
+(test "a 100 response carries no body and leaves the next response unconsumed"
+  (let head "HTTP/1.1 100 Continue\r\nContent-Length: 5\r\n\r\n")
+  (let following "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+  (let raw (concat &head &following))
+  (and
+    (equal-text &(response-plan-for-text &(Method:Get) &raw &(limits-default))
+                &"no-body")
+    (and
+      (equal-text &(response-body-kind-for &(Method:Get) &raw &(limits-default))
+                  &"none")
+      (and
+        (equal-i64 (response-consumed-for &(Method:Get) &raw &(limits-default))
+                   (len &head))
+        (and
+          (equal-text &(response-remainder-for &(Method:Get) &raw &(limits-default))
+                      &following)
+          (equal-text
+            &(parsed-response-body-kind-for &(Method:Get) &raw &(limits-default))
+            &"none"|)
+
+(test "a 101 response leaves switched-protocol bytes unconsumed"
+  (let head "HTTP/1.1 101 Switching Protocols\r\nTransfer-Encoding: chunked\r\n\r\n")
+  (let following "5\r\nhello\r\n0\r\n\r\n")
+  (let raw (concat &head &following))
+  (and
+    (equal-text &(response-plan-for-text &(Method:Get) &raw &(limits-default))
+                &"no-body")
+    (and
+      (equal-text &(response-body-kind-for &(Method:Get) &raw &(limits-default))
+                  &"none")
+      (and
+        (equal-i64 (response-consumed-for &(Method:Get) &raw &(limits-default))
+                   (len &head))
+        (and
+          (equal-text &(response-remainder-for &(Method:Get) &raw &(limits-default))
+                      &following)
+          (equal-text
+            &(parsed-response-body-kind-for &(Method:Get) &raw &(limits-default))
+            &"none"|)
+
+(test "a 103 response ignores conflicting framing fields"
+  (let head
+    "HTTP/1.1 103 Early Hints\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n")
+  (let following "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+  (let raw (concat &head &following))
+  (and
+    (equal-text &(response-plan-for-text &(Method:Get) &raw &(limits-default))
+                &"no-body")
+    (and
+      (equal-text &(response-body-kind-for &(Method:Get) &raw &(limits-default))
+                  &"none")
+      (and
+        (equal-i64 (response-consumed-for &(Method:Get) &raw &(limits-default))
+                   (len &head))
+        (and
+          (equal-text &(response-remainder-for &(Method:Get) &raw &(limits-default))
+                      &following)
+          (equal-text
+            &(parsed-response-body-kind-for &(Method:Get) &raw &(limits-default))
+            &"none"|)
+
+(test "a 204 response carries no body even with Content-Length"
+  (let head "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n")
+  (let following "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+  (let raw (concat &head &following))
+  (and
+    (equal-text &(response-plan-for-text &(Method:Get) &raw &(limits-default))
+                &"no-body")
+    (and (equal-text &(parsed-plan &raw) &"no-body")
+      (and (equal-text &(parsed-response-kind &raw) &"none")
+        (and
+          (equal-i64 (response-consumed-for &(Method:Get) &raw &(limits-default))
+                     (len &head))
+          (equal-text &(response-remainder-for &(Method:Get) &raw &(limits-default))
+                      &following|)
+
+(test "a 204 response carries no body even with Transfer-Encoding"
+  (let head "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n")
+  (let following "5\r\nhello\r\n0\r\n\r\n")
+  (let raw (concat &head &following))
+  (and
+    (equal-text &(response-plan-for-text &(Method:Get) &raw &(limits-default))
+                &"no-body")
+    (and
+      (equal-text &(response-body-kind-for &(Method:Get) &raw &(limits-default))
+                  &"none")
+      (and
+        (equal-i64 (response-consumed-for &(Method:Get) &raw &(limits-default))
+                   (len &head))
+        (equal-text &(response-remainder-for &(Method:Get) &raw &(limits-default))
+                    &following|)
+
+(test "a 304 response carries no body even with Content-Length"
+  (let head "HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n")
+  (let following "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+  (let raw (concat &head &following))
+  (and
+    (equal-text &(response-plan-for-text &(Method:Get) &raw &(limits-default))
+                &"no-body")
+    (and
+      (equal-text &(response-body-kind-for &(Method:Get) &raw &(limits-default))
+                  &"none")
+      (and
+        (equal-i64 (response-consumed-for &(Method:Get) &raw &(limits-default))
+                   (len &head))
+        (and
+          (equal-text &(response-remainder-for &(Method:Get) &raw &(limits-default))
+                      &following)
+          (equal-text
+            &(parsed-response-body-kind-for &(Method:Get) &raw &(limits-default))
+            &"none"|)
+
+(test "a 304 response carries no body even with Transfer-Encoding"
+  (let head "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n")
+  (let following "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+  (let raw (concat &head &following))
+  (and
+    (equal-text &(response-plan-for-text &(Method:Get) &raw &(limits-default))
+                &"no-body")
+    (and
+      (equal-text &(response-body-kind-for &(Method:Get) &raw &(limits-default))
+                  &"none")
+      (and
+        (equal-i64 (response-consumed-for &(Method:Get) &raw &(limits-default))
+                   (len &head))
+        (equal-text &(response-remainder-for &(Method:Get) &raw &(limits-default))
+                    &following|)
+
+(test "status-only response rules apply with no framing fields"
+  (let head "HTTP/1.1 304 Not Modified\r\n\r\n")
+  (let following "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+  (let raw (concat &head &following))
+  (and (equal-text &(parsed-plan &"HTTP/1.1 100 Continue\r\n\r\n") &"no-body")
+    (and (equal-text &(parsed-plan &"HTTP/1.1 204 No Content\r\n\r\n") &"no-body")
+      (and
+        (equal-text &(response-plan-for-text &(Method:Get) &raw &(limits-default))
+                    &"no-body")
+        (and
+          (equal-i64 (response-consumed-for &(Method:Get) &raw &(limits-default))
+                     (len &head))
+          (equal-text &(response-remainder-for &(Method:Get) &raw &(limits-default))
+                      &following|)
+
+(test "a response to HEAD carries no body even with Content-Length"
+  (let head "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n")
+  (let following "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+  (let raw (concat &head &following))
+  (and
+    (equal-text &(response-plan-for-text &(Method:Head) &raw &(limits-default))
+                &"no-body")
+    (and
+      (equal-text &(response-body-kind-for &(Method:Head) &raw &(limits-default))
+                  &"none")
+      (and
+        (equal-i64 (response-consumed-for &(Method:Head) &raw &(limits-default))
+                   (len &head))
+        (and
+          (equal-text &(response-remainder-for &(Method:Head) &raw &(limits-default))
+                      &following)
+          (equal-text
+            &(parsed-response-body-kind-for &(Method:Head) &raw &(limits-default))
+            &"none"|)
+
+(test "a response to HEAD carries no body even with Transfer-Encoding"
+  (let head "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+  (let following "5\r\nhello\r\n0\r\n\r\n")
+  (let raw (concat &head &following))
+  (and
+    (equal-text &(response-plan-for-text &(Method:Head) &raw &(limits-default))
+                &"no-body")
+    (and
+      (equal-text &(response-body-kind-for &(Method:Head) &raw &(limits-default))
+                  &"none")
+      (and
+        (equal-i64 (response-consumed-for &(Method:Head) &raw &(limits-default))
+                   (len &head))
+        (and
+          (equal-text &(response-remainder-for &(Method:Head) &raw &(limits-default))
+                      &following)
+          (equal-text
+            &(parsed-response-body-kind-for &(Method:Head) &raw &(limits-default))
+            &"none"|)
+
+(test "a response to HEAD with no framing ends at the head"
+  (let head "HTTP/1.1 200 OK\r\n\r\n")
+  (let following "HTTP/1.1 204 No Content\r\n\r\n")
+  (let raw (concat &head &following))
+  (and
+    (equal-text &(response-plan-for-text &(Method:Head) &raw &(limits-default))
+                &"no-body")
+    (and
+      (equal-i64 (response-consumed-for &(Method:Head) &raw &(limits-default))
+                 (len &head))
+      (equal-text &(response-remainder-for &(Method:Head) &raw &(limits-default))
+                  &following|)
+
+(test "a 2xx response to CONNECT leaves tunnel bytes unconsumed"
+  (let head "HTTP/1.1 200 Connection Established\r\nContent-Length: 5\r\n\r\n")
+  (let tunnel "tunnel bytes that are not an HTTP message")
+  (let raw (concat &head &tunnel))
+  (and
+    (equal-text &(response-plan-for-text &(Method:Connect) &raw &(limits-default))
+                &"no-body")
+    (and
+      (equal-text &(response-body-kind-for &(Method:Connect) &raw &(limits-default))
+                  &"none")
+      (and
+        (equal-i64 (response-consumed-for &(Method:Connect) &raw &(limits-default))
+                   (len &head))
+        (and
+          (equal-text &(response-remainder-for &(Method:Connect) &raw &(limits-default))
+                      &tunnel)
+          (equal-text
+            &(parsed-response-body-kind-for &(Method:Connect) &raw &(limits-default))
+            &"none"|)
+
+(test "a 2xx CONNECT response leaves chunk-looking tunnel bytes unconsumed"
+  (let head "HTTP/1.1 200 Connection Established\r\nTransfer-Encoding: chunked\r\n\r\n")
+  (let tunnel "5\r\nhello\r\n0\r\n\r\n")
+  (let raw (concat &head &tunnel))
+  (and
+    (equal-text &(response-plan-for-text &(Method:Connect) &raw &(limits-default))
+                &"no-body")
+    (and
+      (equal-text &(response-body-kind-for &(Method:Connect) &raw &(limits-default))
+                  &"none")
+      (and
+        (equal-i64 (response-consumed-for &(Method:Connect) &raw &(limits-default))
+                   (len &head))
+        (equal-text &(response-remainder-for &(Method:Connect) &raw &(limits-default))
+                    &tunnel|)
+
+(test "a non-2xx response to CONNECT still parses its Content-Length body"
+  (let head "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\n\r\n")
+  (let raw (concat &head &"forbidden"))
+  (and
+    (equal-text &(response-plan-for-text &(Method:Connect) &raw &(limits-default))
+                &"fixed:9")
+    (and
+      (equal-text &(response-body-kind-for &(Method:Connect) &raw &(limits-default))
+                  &"bytes")
+      (and
+        (equal-text
+          &(parsed-response-body-text-for &(Method:Connect) &raw &(limits-default))
+          &"forbidden")
+        (and
+          (equal-i64 (response-consumed-for &(Method:Connect) &raw &(limits-default))
+                     (len &raw))
+          (equal-text &(response-remainder-for &(Method:Connect) &raw &(limits-default))
+                      &""|)
+
+(test "a non-2xx CONNECT response still decodes a chunked body"
+  (let raw
+    "HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nnope\r\n0\r\n\r\n")
+  (and
+    (equal-text &(response-plan-for-text &(Method:Connect) &raw &(limits-default))
+                &"chunked")
+    (equal-text
+      &(parsed-response-body-text-for &(Method:Connect) &raw &(limits-default))
+      &"nope")))
+
+(test "response-body-plan-for frames from status and method"
+  (let fields (FieldList :fields (list (field-new "Content-Length" "5"))))
+  (and
+    (match (response-body-plan-for 200 &(Method:Head) &fields &(limits-default))
+      ((Result:Ok plan) (equal-text &(plan-text plan) &"no-body"))
+      ((Result:Err _) false))
+    (and
+      (match (response-body-plan-for 200 &(Method:Connect) &fields &(limits-default))
+        ((Result:Ok plan) (equal-text &(plan-text plan) &"no-body"))
+        ((Result:Err _) false))
+      (and
+        (match (response-body-plan-for 403 &(Method:Connect) &fields &(limits-default))
+          ((Result:Ok plan) (equal-text &(plan-text plan) &"fixed:5"))
+          ((Result:Err _) false))
+        (and
+          (match (response-body-plan 304 &fields &(limits-default))
+            ((Result:Ok plan) (equal-text &(plan-text plan) &"no-body"))
+            ((Result:Err _) false))
+          (match (response-body-plan 200 &fields &(limits-default))
+            ((Result:Ok plan) (equal-text &(plan-text plan) &"fixed:5"))
+            ((Result:Err _) false|)
 
 ; --- Limits ---
 
@@ -1017,3 +1375,5 @@
   (match (plan-length &(BodyPlan:Fixed 12))
     ((Option:Some length) (equal-i64 length 12))
     ((Option:None) false)))
+
+; --- Exact head and trailer byte budgets ---

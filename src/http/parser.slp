@@ -45,13 +45,14 @@
   limits-max-field-line limits-max-field-count limits-max-head-bytes
   limits-max-body-bytes limits-max-chunk-size limits-strict-crlf limits-reject-obs-fold
   limits-default error-new error-kind-of error-message-of error-offset-of
-  standard-method is-token is-field-name is-field-value is-digit is-ows trim-ows
-  empty-strings head-plan)
-(take http:framing plan-of)
+  status-line-status standard-method is-token is-field-name is-field-value is-digit
+  is-ows trim-ows empty-strings head-plan)
+(take http:framing plan-of response-body-plan response-body-plan-for)
 
-(export LineEnd ChunkClose line-end parse-request-head parse-response-head parse-head
-  parse-body parse-request parse-response parse-message decode-chunked make-error
-  reanchor shift-error is-incomplete-error)
+(export LineEnd ChunkClose line-end parse-request-head parse-response-head
+  parse-response-head-for parse-head parse-body parse-request parse-response
+  parse-response-for parse-message decode-chunked make-error reanchor shift-error
+  is-incomplete-error)
 
 ; --- Bytes the grammar is written with ---
 
@@ -538,7 +539,28 @@
                         (Parsed :value (Head:RequestHead line fields plan)
                                 :consumed (+ line-bytes field-bytes|)
 
+; The method-aware head parse: RFC 9112 §6.3's HEAD and CONNECT rules need the
+; method of the request the response answers, which `parse-response-head`
+; cannot know. A client that remembers what it sent calls this instead.
+(fn parse-response-head-for ((method &Method) (src &String) (limits &Limits))
+  -> (Result (Parsed Head) ParseError)
+  (parse-response-head-method (Option:Some (clone method)) src limits))
+
+; The backwards-compatible head parse, with no request method. The status-code
+; rules of RFC 9112 §6.3 (1xx, 204 and 304 carry no body) still apply, because
+; they come from the status line this function has just parsed.
 (fn parse-response-head ((src &String) (limits &Limits))
+  -> (Result (Parsed Head) ParseError)
+  (parse-response-head-method (Option:None) src limits))
+
+(fn response-plan-for-method
+  ((status i64) (method (Option Method)) (fields &FieldList) (limits &Limits))
+  -> (Result BodyPlan ParseError)
+  (match method
+    ((Option:Some value) (response-body-plan-for status &value fields limits))
+    ((Option:None) (response-body-plan status fields limits|)
+
+(fn parse-response-head-method ((method (Option Method)) (src &String) (limits &Limits))
   -> (Result (Parsed Head) ParseError)
   (match (parse-status-line src 0 limits)
     ((Result:Err error) (Result:Err error))
@@ -550,7 +572,8 @@
             ((Result:Ok fields-parsed)
               (match fields-parsed
                 ((Parsed :value fields :consumed field-bytes)
-                  (match (plan-of &fields false limits)
+                  (let status (status-line-status &line))
+                  (match (response-plan-for-method status method &fields limits)
                     ((Result:Err error) (Result:Err (reanchor &error src line-bytes)))
                     ((Result:Ok plan)
                       (Result:Ok
@@ -763,8 +786,19 @@
                         (make-error (ParseErrorKind:InvalidStartLine)
                           "expected a request, found a status line" src 0|)
 
+; The method-aware whole-response parse, paired with `parse-response-head-for`.
+; A 2xx CONNECT response and every response to HEAD leave the bytes after the
+; head unconsumed as `Body:None`.
+(fn parse-response-for ((method &Method) (src &String) (limits &Limits))
+  -> (Result Response ParseError)
+  (parse-response-method (Option:Some (clone method)) src limits))
+
 (fn parse-response ((src &String) (limits &Limits)) -> (Result Response ParseError)
-  (match (parse-response-head src limits)
+  (parse-response-method (Option:None) src limits))
+
+(fn parse-response-method ((method (Option Method)) (src &String) (limits &Limits))
+  -> (Result Response ParseError)
+  (match (parse-response-head-method method src limits)
     ((Result:Err error) (Result:Err error))
     ((Result:Ok head-parsed)
       (match head-parsed
