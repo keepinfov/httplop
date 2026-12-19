@@ -396,8 +396,9 @@
 
 ; Zero or more field lines, ended by an empty one. `consumed` counts from
 ; `pos`, including the empty terminator, which is what a caller needs to find
-; the body.
-(fn parse-field-lines ((src &String) (pos i64) (limits &Limits))
+; the body. The byte budget starts at the start line for a head and at `pos`
+; for trailers, so chunk data never counts against the trailer budget.
+(fn parse-field-lines ((src &String) (pos i64) (section-start i64) (limits &Limits))
   -> (Result (Parsed FieldList) ParseError)
   (let mut entries (list (field-new "" "")))
   (let discarded (remove &mut entries 0))
@@ -420,6 +421,12 @@
             (make-error (ParseErrorKind:LimitExceeded)
               "a field line is longer than the configured limit" src at))))
       ((LineEnd:End stop next)
+        ; The empty line is part of the section too: check before returning it.
+        (when (> (- next section-start) (limits-max-head-bytes limits))
+          (break
+            (Result:Err
+              (make-error (ParseErrorKind:LimitExceeded)
+                "the field section is larger than the configured limit" src index))))
         (let line (substring src index stop))
         (if (= (len &line) 0)
           (break
@@ -447,12 +454,6 @@
                     (Result:Err
                       (make-error (ParseErrorKind:LimitExceeded)
                         "more field lines than the configured limit" src index))))))
-            (when (> next (limits-max-head-bytes limits))
-              (break
-                (Result:Err
-                  (make-error (ParseErrorKind:LimitExceeded)
-                    "the field section is larger than the configured limit" src
-                    index))))
             (set index next|)
 
 ; field-line = field-name ":" OWS field-value OWS. A space before the colon is
@@ -527,7 +528,7 @@
     ((Result:Ok line-parsed)
       (match line-parsed
         ((Parsed :value line :consumed line-bytes)
-          (match (parse-field-lines src line-bytes limits)
+          (match (parse-field-lines src line-bytes 0 limits)
             ((Result:Err error) (Result:Err error))
             ((Result:Ok fields-parsed)
               (match fields-parsed
@@ -567,7 +568,7 @@
     ((Result:Ok line-parsed)
       (match line-parsed
         ((Parsed :value line :consumed line-bytes)
-          (match (parse-field-lines src line-bytes limits)
+          (match (parse-field-lines src line-bytes 0 limits)
             ((Result:Err error) (Result:Err error))
             ((Result:Ok fields-parsed)
               (match fields-parsed
@@ -700,7 +701,7 @@
                     "a chunk is larger than the configured limit" src index)))
               (if (= size 0)
                 ; last-chunk, then the trailer section
-                (match (parse-field-lines src next limits)
+                (match (parse-field-lines src next next limits)
                   ((Result:Err error) (break (Result:Err error)))
                   ((Result:Ok trailers-parsed)
                     (match trailers-parsed
@@ -760,9 +761,14 @@
             ((Parsed :value chunked :consumed used)
               (Result:Ok (Parsed :value (Body:Chunked chunked) :consumed used)))))))
     ((BodyPlan:UntilClose)
-      (Result:Ok
-        (Parsed :value (Body:CloseDelimited (substring src 0 (len src)))
-                :consumed (len src|)
+      (if (> (len src) (limits-max-body-bytes limits))
+        (Result:Err
+          (make-error (ParseErrorKind:LimitExceeded)
+            "the body is larger than the configured limit" src
+            (limits-max-body-bytes limits)))
+        (Result:Ok
+          (Parsed :value (Body:CloseDelimited (substring src 0 (len src)))
+                  :consumed (len src|)
 
 ; --- Whole messages ---
 

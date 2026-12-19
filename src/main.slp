@@ -536,6 +536,16 @@
           :strict-crlf true
           :reject-obs-fold false))
 
+(fn tight-head-limits () -> Limits
+  (Limits :max-start-line 8192
+          :max-field-line 8192
+          :max-field-count 100
+          :max-head-bytes 64
+          :max-body-bytes 8_388_608
+          :max-chunk-size 1_048_576
+          :strict-crlf true
+          :reject-obs-fold false))
+
 (fn tight-chunk-limits () -> Limits
   (Limits :max-start-line 8192
           :max-field-line 8192
@@ -1080,6 +1090,55 @@
     ((Result:Err error)
       (equal-text &(kind-text (error-kind-of &error)) &"limit-exceeded"|)
 
+(test "a close-delimited body at the body limit succeeds"
+  (let raw "HTTP/1.1 200 OK\r\n\r\nabcd")
+  (match (parse-response &raw &(tight-body-limits))
+    ((Result:Ok response)
+      (and (equal-text &(body-text &(response-body &response)) &"abcd")
+           (equal-i64 (body-length &(response-body &response)) 4)))
+    ((Result:Err _) false)))
+
+(test "a close-delimited body over the body limit is refused"
+  (let raw "HTTP/1.1 200 OK\r\n\r\nabcde")
+  (match (parse-response &raw &(tight-body-limits))
+    ((Result:Ok _) false)
+    ((Result:Err error)
+      (equal-text &(kind-text (error-kind-of &error)) &"limit-exceeded"|)
+
+(test "a chunked body larger than max-head-bytes accepts a small trailer"
+  (let raw
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n40\r\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n0\r\nX-Sum: 11\r\n\r\n")
+  (match (parse-response &raw &(tight-head-limits))
+    ((Result:Ok response)
+      (let body (response-body &response))
+      (and (equal-i64 (body-length &body) 64)
+        (and
+          (equal-text &(body-text &body)
+            &"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+          (match body
+            ((Body:Chunked chunked)
+              (let trailers (chunked-trailers &chunked))
+              (and (equal-i64 (fields-len &trailers) 1)
+                   (equal-text &(first-value &trailers &"x-sum") &"11")))
+            (_ false)))))
+    ((Result:Err _) false)))
+
+(test "a trailer section larger than max-head-bytes is refused"
+  (let raw
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX-Large: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n")
+  (match (parse-response &raw &(tight-head-limits))
+    ((Result:Ok _) false)
+    ((Result:Err error)
+      (equal-text &(kind-text (error-kind-of &error)) &"limit-exceeded"|)
+
+(test "a response head larger than max-head-bytes is refused"
+  (let raw
+    "HTTP/1.1 200 OK\r\nX-Large: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nContent-Length: 0\r\n\r\n")
+  (match (parse-response &raw &(tight-head-limits))
+    ((Result:Ok _) false)
+    ((Result:Err error)
+      (equal-text &(kind-text (error-kind-of &error)) &"limit-exceeded"|)
+
 (test "a chunk larger than the limit is refused"
   (let raw
     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
@@ -1377,3 +1436,64 @@
     ((Option:None) false)))
 
 ; --- Exact head and trailer byte budgets ---
+
+(fn head-byte-limits ((maximum i64)) -> Limits
+  (Limits :max-start-line 8192
+          :max-field-line 8192
+          :max-field-count 100
+          :max-head-bytes maximum
+          :max-body-bytes 1048576
+          :max-chunk-size 1048576
+          :strict-crlf true
+          :reject-obs-fold false))
+
+(fn head-fits-exactly ((raw &String) (is-request bool)) -> bool
+  (let exact (head-byte-limits (len raw)))
+  (let short (head-byte-limits (- (len raw) 1)))
+  (let accepted
+    (if is-request (parse-request-head raw &exact) (parse-response-head raw &exact)))
+  (let rejected
+    (if is-request (parse-request-head raw &short) (parse-response-head raw &short)))
+  (and
+    (match accepted
+      ((Result:Ok parsed)
+        (match parsed
+          ((Parsed :value _ :consumed used) (= used (len raw)))))
+      ((Result:Err _) false))
+    (match rejected
+      ((Result:Ok _) false)
+      ((Result:Err error)
+        (equal-text &(kind-text (error-kind-of &error)) &"limit-exceeded"|)
+
+(test "request head budget includes its start line and empty terminator"
+  (head-fits-exactly &"GET / HTTP/1.1\r\n\r\n" true))
+
+(test "request head budget includes fields and their terminator"
+  (head-fits-exactly &"GET / HTTP/1.1\r\nHost: a\r\n\r\n" true))
+
+(test "response head budget includes its start line and empty terminator"
+  (head-fits-exactly &"HTTP/1.1 204 No Content\r\n\r\n" false))
+
+(test "response head budget includes fields and their terminator"
+  (head-fits-exactly &"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n" false))
+
+(fn trailer-fits-exactly ((trailer &String)) -> bool
+  (let raw (concat &"1\r\na\r\n0\r\n" trailer))
+  (let exact (head-byte-limits (len trailer)))
+  (let short (head-byte-limits (- (len trailer) 1)))
+  (and
+    (match (decode-chunked &raw 0 &exact)
+      ((Result:Ok parsed)
+        (match parsed
+          ((Parsed :value _ :consumed used) (= used (len &raw)))))
+      ((Result:Err _) false))
+    (match (decode-chunked &raw 0 &short)
+      ((Result:Ok _) false)
+      ((Result:Err error)
+        (equal-text &(kind-text (error-kind-of &error)) &"limit-exceeded"|)
+
+(test "an empty trailer section counts its CRLF in the byte budget"
+  (trailer-fits-exactly &"\r\n"))
+
+(test "a nonempty trailer section counts its final CRLF in the byte budget"
+  (trailer-fits-exactly &"X: a\r\n\r\n"))
