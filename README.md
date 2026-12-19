@@ -38,13 +38,19 @@ later without this package changing.
   refuses a field name or value that could split a header in two.
 - Linear output construction through Slopium's `std:builder`.
 
-## Install
+## Source and release status
 
-```toml
-[dependencies]
-std = { toolchain = true }
-httplop = { git = "https://github.com/keepinfov/httplop.git", tag = "v0.1.0" }
-```
+The canonical repository is
+[keepinfov/httplop](https://github.com/keepinfov/httplop). The manifest version
+`0.1.0` is not evidence that a corresponding Git tag has been published. This
+working tree, including method-aware response parsing and the limit fixes,
+is unreleased; no installable source revision or release tag is advertised yet.
+
+Once reviewed source is published, depend on a full commit containing the
+required API and let `Slopium.lock` retain its identity and package checksum.
+Until then, the examples below describe the checked-out source, not a released
+package. Do not substitute a machine-local path or an unverified tag in a
+reproducible consumer or published installation recipe.
 
 ## Parse a request
 
