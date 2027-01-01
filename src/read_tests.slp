@@ -1,0 +1,331 @@
+(take read Reader Event Step Error request response feed eof)
+(take http:types Method Limits Message Body ParseError limits-default request-body
+  response-body body-text error-offset-of error-line-of error-column-of)
+(take http:parser parse-message)
+(take http:serializer write-message)
+(take core:option Option)
+(take core:result Result)
+(take core:panic panic)
+(take core:string equals concat)
+
+(fn reader ((value (Result Reader Error))) -> Reader
+  (match value
+    ((Result:Ok value) value)
+    ((Result:Err _)
+      (panic &"reader setup")
+      (loop
+        (do|)
+
+(fn step ((value (Result Step Error))) -> Step
+  (match value
+    ((Result:Ok value) value)
+    ((Result:Err _)
+      (panic &"reader operation")
+      (loop
+        (do|)
+
+(fn message ((value Step) (count i64)) -> Message
+  (match value
+    ((Step :consumed used :event event)
+      (when (!= used count)
+        (panic &"reader consumed count"))
+      (match event
+        ((Event:Message value) value)
+        (_
+          (panic &"reader message expected")
+          (loop
+            (do|)
+
+(fn need ((value Step) (count i64)) -> bool
+  (match value
+    ((Step :consumed used :event event)
+      (and (= used count)
+        (match event
+          ((Event:Need) true)
+          (_ false|)
+
+(fn tag ((value (Result Step Error))) -> i64
+  (match value
+    ((Result:Ok (Step :consumed _ :event event))
+      (match event
+        ((Event:Need) 0)
+        ((Event:Message _) 1)
+        ((Event:Closed) 2)))
+    ((Result:Err error)
+      (match error
+        ((Error:InvalidInput) 3)
+        ((Error:Malformed _) 4)
+        ((Error:Limit _) 5)
+        ((Error:Truncated _) 6|)
+
+(fn text ((value &Message)) -> String
+  (match value
+    ((Message:RequestMessage request) (body-text &(request-body request)))
+    ((Message:ResponseMessage response) (body-text &(response-body response|)
+
+(fn policy
+  ((start i64)
+    (field i64)
+    (head i64)
+    (body i64)
+    (chunk i64)
+    (count i64)
+    (strict bool)
+    (fold bool))
+  -> Limits
+  (Limits :max-start-line start
+          :max-field-line field
+          :max-field-count count
+          :max-head-bytes head
+          :max-body-bytes body
+          :max-chunk-size chunk
+          :strict-crlf strict
+          :reject-obs-fold fold))
+
+(fn all-splits ((raw &String)) -> bool
+  (let expected
+    (match (parse-message raw &(limits-default))
+      ((Result:Ok value) (write-message &value))
+      ((Result:Err _)
+        (panic &"finite reader reference")
+        (loop
+          (do)))))
+  (let n (len raw))
+  (let mut split 0)
+  (let mut good true)
+  (while (<= split n)
+    (let mut state (reader (request &(limits-default))))
+    (let first (step (feed &mut state raw 0 split)))
+    (if (= split n)
+      (set good (and good (equals &(write-message &(message first n)) &expected)))
+      (do
+        (set good (and good (need first split)))
+        (let result (message (step (feed &mut state raw split n)) (- n split)))
+        (set good (and good (equals &(write-message &result) &expected)))))
+    (set split (+ split 1)))
+  good)
+
+(const fixed "POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 5\r\n\r\na\0\xff\nb")
+(const chunked
+  "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2;x=y\r\na\0\r\n3\r\n\xff\nb\r\n0\r\nX-End: yes\r\n\r\n")
+
+(test "stream fixed binary body at every split"
+  (all-splits &fixed))
+
+(test "stream chunk size extensions data and trailers at every split"
+  (all-splits &chunked))
+
+(test "stream byte at a time retains all cursors"
+  (let mut good true)
+  (let values (list fixed chunked))
+  (let mut k 0)
+  (while (< k (len &values))
+    (let raw (get-ref &values k))
+    (let mut state (reader (request &(limits-default))))
+    (let mut i 0)
+    (while (< i (len raw))
+      (let value (step (feed &mut state raw i (+ i 1))))
+      (if (= (+ i 1) (len raw))
+        (set good (and good (equals &(text &(message value 1)) &"a\0\xff\nb")))
+        (set good (and good (need value 1))))
+      (set i (+ i 1)))
+    (set k (+ k 1)))
+  good)
+
+(test "stream leaves a pipeline suffix in unchanged caller storage"
+  (let first "GET /first HTTP/1.1\r\n\r\n")
+  (let raw (concat &first &fixed))
+  (let mut state (reader (request &(limits-default))))
+  (let one (message (step (feed &mut state &raw 0 (len &raw))) (len &first)))
+  (let two (message (step (feed &mut state &raw (len &first) (len &raw))) (len &fixed)))
+  (and (equals &(text &one) &"")
+       (equals &(text &two) &"a\0\xff\nb")
+       (equals &raw &(concat &first &fixed))
+       (= (tag (eof &mut state)) 2)))
+
+(test "stream local range errors do not poison a healthy reader"
+  (let mut state (reader (request &(limits-default))))
+  (and (= (tag (feed &mut state &fixed -1 0)) 3)
+    (= (tag (feed &mut state &fixed 1 0)) 3)
+    (= (tag (feed &mut state &fixed 0 (+ (len &fixed) 1))) 3)
+    (need (step (feed &mut state &fixed 3 3)) 0)
+    (equals
+      &(text &(message (step (feed &mut state &fixed 0 (len &fixed))) (len &fixed)))
+      &"a\0\xff\nb")))
+
+(test "stream clean EOF and feed after EOF consume nothing"
+  (let mut state (reader (request &(limits-default))))
+  (let closed (step (eof &mut state)))
+  (let again (step (feed &mut state &fixed 0 (len &fixed))))
+  (and
+    (match closed
+      ((Step :consumed used :event event)
+        (and (= used 0)
+          (match event
+            ((Event:Closed) true)
+            (_ false)))))
+    (match again
+      ((Step :consumed used :event event)
+        (and (= used 0)
+          (match event
+            ((Event:Closed) true)
+            (_ false)))))
+    (= (tag (eof &mut state)) 2)))
+
+(test "stream EOF truncates every unfinished fixed and chunked state"
+  (let values (list fixed chunked))
+  (let mut good true)
+  (let mut k 0)
+  (while (< k (len &values))
+    (let raw (get-ref &values k))
+    (let mut i 1)
+    (while (< i (len raw))
+      (let mut state (reader (request &(limits-default))))
+      (set good (and good (need (step (feed &mut state raw 0 i)) i)))
+      (set good (and good (= (tag (eof &mut state)) 6)))
+      (set good (and good (= (tag (feed &mut state raw i (len raw))) 6)))
+      (set i (+ i 1)))
+    (set k (+ k 1)))
+  good)
+
+(test "stream close-delimited response completes only at EOF"
+  (let raw "HTTP/1.1 200 OK\r\n\r\na\0\xff\nb")
+  (let mut good true)
+  (let mut split 0)
+  (while (<= split (len &raw))
+    (let mut state (reader (response &(Method:Get) &(limits-default))))
+    (set good (and good (need (step (feed &mut state &raw 0 split)) split)))
+    (set good
+      (and good
+           (need (step (feed &mut state &raw split (len &raw))) (- (len &raw) split))))
+    (set good
+      (and good (equals &(text &(message (step (eof &mut state)) 0)) &"a\0\xff\nb")))
+    (set good (and good (= (tag (eof &mut state)) 2)))
+    (set split (+ split 1)))
+  good)
+
+(test "stream HEAD and successful CONNECT stop before body and tunnel bytes"
+  (let head
+    "HTTP/1.1 200 OK\r\nContent-Length: nonsense\r\nTransfer-Encoding: bad\r\n\r\n")
+  (let raw (concat &head &"\0\xfftunnel"))
+  (let methods (list (Method:Head) (Method:Connect)))
+  (let mut good true)
+  (let mut i 0)
+  (while (< i (len &methods))
+    (let mut state (reader (response (get-ref &methods i) &(limits-default))))
+    (let value (message (step (feed &mut state &raw 0 (len &raw))) (len &head)))
+    (set good (and good (equals &(text &value) &"") (= (tag (eof &mut state)) 2)))
+    (set i (+ i 1)))
+  good)
+
+(test "stream informational response leaves the final response for another step"
+  (let first "HTTP/1.1 100 Continue\r\nContent-Length: garbage\r\n\r\n")
+  (let raw (concat &first &"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx"))
+  (let mut state (reader (response &(Method:Get) &(limits-default))))
+  (let one (message (step (feed &mut state &raw 0 (len &raw))) (len &first)))
+  (let two
+    (message (step (feed &mut state &raw (len &first) (len &raw)))
+             (- (len &raw) (len &first))))
+  (and (equals &(text &one) &"") (equals &(text &two) &"x")))
+
+(test "stream rejects invalid limits before constructing storage"
+  (let values
+    (list (policy -1 8 64 8 8 2 true false) (policy 8 -1 64 8 8 2 true false)
+      (policy 8 8 -1 8 8 2 true false) (policy 8 8 64 -1 8 2 true false)
+      (policy 8 8 64 8 -1 2 true false) (policy 8 8 64 8 8 -1 true false)
+      (policy 8 9223372036854775807 64 8 8 2 true false)
+      (policy 8 8 9223372036854775807 8 8 2 true false)))
+  (let mut good true)
+  (let mut i 0)
+  (while (< i (len &values))
+    (set good
+      (and good
+        (match (request (get-ref &values i))
+          ((Result:Err error)
+            (match error
+              ((Error:InvalidInput) true)
+              (_ false)))
+          ((Result:Ok _) false))))
+    (set i (+ i 1)))
+  good)
+
+(test "stream rejects an overlong unfinished start line immediately"
+  (let mut state (reader (request &(policy 5 8 64 8 8 2 true false))))
+  (and (need (step (feed &mut state &"12345" 0 5)) 5)
+       (= (tag (feed &mut state &"6" 0 1)) 5)
+       (= (tag (eof &mut state)) 5)))
+
+(test "stream rejects an overlong unfinished field without waiting for newline"
+  (let raw "GET / HTTP/1.1\r\nA:1234")
+  (let mut state (reader (request &(policy 14 5 64 8 8 2 true false))))
+  (= (tag (feed &mut state &raw 0 (len &raw))) 5))
+
+(test "stream counts the complete head including the empty terminator"
+  (let raw "GET / HTTP/1.1\r\n\r\n")
+  (let mut exact (reader (request &(policy 14 8 18 0 0 0 true false))))
+  (let mut short (reader (request &(policy 14 8 17 0 0 0 true false))))
+  (and (= (tag (feed &mut exact &raw 0 (len &raw))) 1)
+       (= (tag (feed &mut short &raw 0 (len &raw))) 5)))
+
+(test "stream fixed size and chunk size limits fail before payload arrival"
+  (let fixed-head "POST / HTTP/1.1\r\nContent-Length: 6\r\n\r\n")
+  (let chunk-head "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n")
+  (let mut a (reader (request &(policy 32 32 128 5 5 4 true false))))
+  (let mut b (reader (request &(policy 32 32 128 8 5 4 true false))))
+  (and (= (tag (feed &mut a &fixed-head 0 (len &fixed-head))) 5)
+       (= (tag (feed &mut b &chunk-head 0 (len &chunk-head))) 5)))
+
+(test "stream decoded chunk total is bounded before another chunk payload"
+  (let raw "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\n")
+  (let mut state (reader (request &(policy 32 32 128 5 3 4 true false))))
+  (= (tag (feed &mut state &raw 0 (len &raw))) 5))
+
+(test "stream close-delimited body accepts exact size and refuses one more byte"
+  (let raw "HTTP/1.1 200 OK\r\n\r\n12345")
+  (let mut a (reader (response &(Method:Get) &(policy 32 32 128 5 5 4 true false))))
+  (let mut b (reader (response &(Method:Get) &(policy 32 32 128 5 5 4 true false))))
+  (and (= (tag (feed &mut a &raw 0 (len &raw))) 0)
+       (equals &(text &(message (step (eof &mut a)) 0)) &"12345")
+       (= (tag (feed &mut b &raw 0 (len &raw))) 0)
+       (= (tag (feed &mut b &"x" 0 1)) 5)))
+
+(test "stream malformed metadata and chunk endings latch without resynchronization"
+  (let values
+    (list "GET / HTTP/1.1\rX" "GET / HTTP/1.1\n\n"
+      "GET / HTTP/1.1\r\nBad Name: x\r\n\r\n"
+      "GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n"
+      "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nz\r\n"
+      "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx!"
+      "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r!"))
+  (let mut good true)
+  (let mut i 0)
+  (while (< i (len &values))
+    (let raw (get-ref &values i))
+    (let mut state (reader (request &(limits-default))))
+    (set good
+      (and good
+           (= (tag (feed &mut state raw 0 (len raw))) 4)
+           (= (tag (feed &mut state &fixed 0 (len &fixed))) 4)
+           (= (tag (eof &mut state)) 4)))
+    (set i (+ i 1)))
+  good)
+
+(test "stream lenient LF and folded headers retain the shared grammar"
+  (let raw "POST / HTTP/1.1\nTransfer-Encoding: chunked\nX: one\n two\n\n1\nx\n0\n\n")
+  (let mut state (reader (request &(policy 32 32 128 8 8 4 false false))))
+  (equals &(text &(message (step (feed &mut state &raw 0 (len &raw))) (len &raw)))
+          &"x"))
+
+(test "stream trailer errors preserve message-relative positions after binary data"
+  (let prefix "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\n\0\r\n0\r\n")
+  (let raw (concat &prefix &"Bad Name: x\r\n\r\n"))
+  (let mut state (reader (request &(limits-default))))
+  (match (feed &mut state &raw 0 (len &raw))
+    ((Result:Err error)
+      (match error
+        ((Error:Malformed cause)
+          (and (= (error-offset-of &cause) (len &prefix))
+               (= (error-line-of &cause) 8)
+               (= (error-column-of &cause) 1)))
+        (_ false)))
+    ((Result:Ok _) false)))

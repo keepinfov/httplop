@@ -1,0 +1,523 @@
+; D-001: retain framing cursors, not a repeatedly parsed growing prefix.
+(take core:option Option)
+(take core:result Result)
+(take core:panic panic)
+(take core:bytes Buffer (new :as buffer) max-size size clear append-byte to-string)
+(take core:string byte-at substring)
+(take http:types Method Limits Head Body BodyPlan Message Request Response ChunkedBody
+  FieldList Parsed ParseError ParseErrorKind head-plan error-new error-kind-of
+  error-message-of error-offset-of error-line-of error-column-of limits-max-start-line
+  limits-max-field-line limits-max-field-count limits-max-head-bytes
+  limits-max-body-bytes limits-max-chunk-size limits-strict-crlf)
+(take http:parser parse-request-head parse-response-head-for chunk-size-of
+  parse-field-lines)
+(export Reader Event Step Error request response feed eof)
+
+(enum Error
+  InvalidInput
+  (Malformed ((cause ParseError)))
+  (Limit ((cause ParseError)))
+  (Truncated ((cause ParseError|)
+
+(enum Event
+  Need
+  (Message ((value Message)))
+  Closed)
+
+(struct Step ((consumed i64) (event Event)))
+(enum Phase
+  Head
+  Fixed
+  Size
+  Data
+  End
+  LF
+  Trailers
+  Close
+  Closed)
+(struct Cursor ((offset i64) (line i64) (column i64)))
+(struct Scan ((bytes Buffer) (width i64) (cr bool) (lines i64) (base i64) (line i64)))
+(struct Payload ((bytes Buffer) (chunks (List String)) (remaining i64) (total i64)))
+(struct Reader
+  ((method (Option Method))
+    (limits Limits)
+    (phase Phase)
+    (cursor Cursor)
+    (scan Scan)
+    (payload Payload)
+    (head (Option Head))
+    (failure (Option Error|)
+(enum Line
+  More
+  (End ((width i64) (ending i64|)
+
+(fn storage ((bound i64)) -> Buffer
+  (match (buffer bound)
+    ((Result:Ok value) value)
+    ((Result:Err _)
+      (panic &"reader: invalid internal bound")
+      (loop
+        (do|)
+
+(fn create ((method (Option Method)) (limits &Limits)) -> (Result Reader Error)
+  (let line (limits-max-field-line limits))
+  (let head (limits-max-head-bytes limits))
+  (let body (limits-max-body-bytes limits))
+  (when (or (< (limits-max-start-line limits) 0)
+            (> (limits-max-start-line limits) (max-size))
+            (< line 0)
+            (> line (- (max-size) 2))
+            (< (limits-max-field-count limits) 0)
+            (< head 0)
+            (> head (max-size))
+            (< body 0)
+            (> body (max-size))
+            (< (limits-max-chunk-size limits) 0)
+            (> (limits-max-chunk-size limits) (max-size)))
+    (return (Result:Err (Error:InvalidInput))))
+  (Result:Ok
+    (Reader :method method
+      :limits (clone limits)
+      :phase (Phase:Head)
+      :cursor (Cursor :offset 0 :line 1 :column 1)
+      :scan (Scan :bytes (storage (if (> head (+ line 2)) head (+ line 2)))
+                  :width 0
+                  :cr false
+                  :lines 0
+                  :base 0
+                  :line 1)
+      :payload (Payload :bytes (storage body) :chunks (list) :remaining 0 :total 0)
+      :head (Option:None)
+      :failure (Option:None|)
+
+(fn request ((limits &Limits)) -> (Result Reader Error)
+  (create (Option:None) limits))
+
+(fn response ((method &Method) (limits &Limits)) -> (Result Reader Error)
+  (create (Option:Some (clone method)) limits))
+
+(fn fault ((kind ParseErrorKind) (text String) (offset i64) (line i64) (column i64))
+  -> Error
+  (let cause (error-new kind text offset line column))
+  (if (= kind (ParseErrorKind:LimitExceeded))
+    (Error:Limit cause)
+    (Error:Malformed cause)))
+
+(fn grammar-error ((error ParseError) (base i64) (line i64)) -> Error
+  (let offset (error-offset-of &error))
+  (let row (error-line-of &error))
+  (let column (error-column-of &error))
+  (fault (error-kind-of &error)
+         (error-message-of &error)
+         (+ base offset)
+         (if (> row 0) (+ line (- row 1)) line)
+         (if (> column 0) column (+ offset 1|)
+
+(fn reset-scan ((scan &mut Scan) (cursor &Cursor)) -> unit
+  (match cursor
+    ((Cursor :offset offset :line line :column _)
+      (match scan
+        ((Scan :bytes bytes :width width :cr cr :lines lines :base base :line row)
+          (clear bytes)
+          (set width 0)
+          (set cr false)
+          (set lines 0)
+          (set base (clone offset))
+          (set row (clone line|)
+
+; The terminating CRLF is storage too, but is not part of a line's content limit.
+(fn scan-byte
+  ((scan &mut Scan)
+    (byte i64)
+    (strict bool)
+    (line-limit i64)
+    (section-limit i64)
+    (offset i64)
+    (line i64)
+    (column i64))
+  -> (Result Line Error)
+  (match scan
+    ((Scan :bytes bytes :width width :cr cr :lines lines :base _ :line _)
+      (when (>= (size bytes) section-limit)
+        (return
+          (Result:Err
+            (fault (ParseErrorKind:LimitExceeded)
+              "the metadata section exceeds its configured limit" offset line column))))
+      (when (and (clone cr) (!= byte 10))
+        (return
+          (Result:Err
+            (fault (ParseErrorKind:Syntax) "a CR must be followed by LF" offset line
+              column))))
+      (when (and (= byte 10) (not (clone cr)) strict)
+        (return
+          (Result:Err
+            (fault (ParseErrorKind:Syntax) "a bare LF is refused by these limits" offset
+              line column))))
+      (when (and (!= byte 10) (!= byte 13) (>= (clone width) line-limit))
+        (return
+          (Result:Err
+            (fault (ParseErrorKind:LimitExceeded)
+              "the unfinished line exceeds its configured limit" offset line column))))
+      (match (append-byte bytes (as u8 byte))
+        ((Result:Err _) (panic &"reader: metadata storage invariant"))
+        ((Result:Ok _) (do)))
+      (if (= byte 10)
+        (do
+          (let content (clone width))
+          (let ending (if (clone cr) 2 1))
+          (set width 0)
+          (set cr false)
+          (set lines (+ (clone lines) 1))
+          (Result:Ok (Line:End content ending)))
+        (do
+          (if (= byte 13) (set cr true) (set width (+ (clone width) 1)))
+          (Result:Ok (Line:More|)
+
+(fn materialize ((head &(Option Head)) (body Body)) -> Message
+  (match (clone head)
+    ((Option:Some (Head:RequestHead line fields _))
+      (Message:RequestMessage (Request :line line :fields fields :body body)))
+    ((Option:Some (Head:ResponseHead line fields _))
+      (Message:ResponseMessage (Response :line line :fields fields :body body)))
+    (_
+      (panic &"reader: missing completed head")
+      (loop
+        (do|)
+
+(fn save-byte ((bytes &mut Buffer) (byte i64) (offset i64) (line i64) (column i64))
+  -> (Result unit Error)
+  (match (append-byte bytes (as u8 byte))
+    ((Result:Ok _) (Result:Ok (do)))
+    ((Result:Err _)
+      (Result:Err
+        (fault (ParseErrorKind:LimitExceeded) "the body exceeds its configured limit"
+          offset line column|)
+
+(fn finish-chunk ((payload &mut Payload) (scan &mut Scan) (cursor &Cursor)) -> unit
+  (match payload
+    ((Payload :bytes bytes :chunks chunks :remaining _ :total _)
+      (push chunks (to-string bytes))
+      (clear bytes)))
+  (reset-scan scan cursor))
+
+(fn advance ((reader &mut Reader) (byte i64)) -> (Result (Option Message) Error)
+  (match reader
+    ((Reader :method method
+             :limits limits
+             :phase phase
+             :cursor cursor
+             :scan scan
+             :payload payload
+             :head head
+             :failure _)
+      (let offset
+        (match cursor
+          ((Cursor :offset value :line _ :column _) (clone value))))
+      (let line
+        (match cursor
+          ((Cursor :offset _ :line value :column _) (clone value))))
+      (let column
+        (match cursor
+          ((Cursor :offset _ :line _ :column value) (clone value))))
+      (when (>= offset (max-size))
+        (return
+          (Result:Err
+            (fault (ParseErrorKind:LimitExceeded)
+              "the wire position exceeds the supported range" offset line column))))
+      (match cursor
+        ((Cursor :offset at :line row :column col)
+          (set at (+ offset 1))
+          (if (= byte 10)
+            (do
+              (set row (+ line 1))
+              (set col 1))
+            (set col (+ column 1)))))
+      (match (clone phase)
+        ((Phase:Head)
+          (let first
+            (match scan
+              ((Scan :bytes _ :width _ :cr _ :lines count :base _ :line _)
+                (= (clone count) 0))))
+          (let limit
+            (if first (limits-max-start-line limits) (limits-max-field-line limits)))
+          (match (scan-byte scan byte (limits-strict-crlf limits) limit
+                   (limits-max-head-bytes limits) offset line column)
+            ((Result:Err error) (return (Result:Err error)))
+            ((Result:Ok status)
+              (match status
+                ((Line:More) (do))
+                ((Line:End width _)
+                  (when (and (not first) (= width 0))
+                    (let text
+                      (match scan
+                        ((Scan :bytes bytes :width _ :cr _ :lines _ :base _ :line _)
+                          (to-string bytes))))
+                    (let parsed
+                      (match method
+                        ((Option:None) (parse-request-head &text limits))
+                        ((Option:Some value)
+                          (parse-response-head-for value &text limits))))
+                    (let value
+                      (match parsed
+                        ((Result:Err error)
+                          (return (Result:Err (grammar-error error 0 1))))
+                        ((Result:Ok (Parsed :value value :consumed _)) value)))
+                    (let plan (head-plan &value))
+                    (set head (Option:Some value))
+                    (reset-scan scan cursor)
+                    (match plan
+                      ((BodyPlan:NoBody)
+                        (return
+                          (Result:Ok (Option:Some (materialize head (Body:None))))))
+                      ((BodyPlan:Fixed count)
+                        (when (= count 0)
+                          (return
+                            (Result:Ok
+                              (Option:Some (materialize head (Body:Bytes ""))))))
+                        (match payload
+                          ((Payload :bytes _ :chunks _ :remaining left :total _)
+                            (set left count)))
+                        (set phase (Phase:Fixed)))
+                      ((BodyPlan:Chunked) (set phase (Phase:Size)))
+                      ((BodyPlan:UntilClose) (set phase (Phase:Close))))))))))
+        ((Phase:Fixed)
+          (match payload
+            ((Payload :bytes bytes :chunks _ :remaining left :total _)
+              (match (save-byte bytes byte offset line column)
+                ((Result:Err error) (return (Result:Err error)))
+                ((Result:Ok _) (do)))
+              (set left (- (clone left) 1))
+              (when (= (clone left) 0)
+                (return
+                  (Result:Ok
+                    (Option:Some
+                      (materialize head (Body:Bytes (to-string bytes))))))))))
+        ((Phase:Close)
+          (match payload
+            ((Payload :bytes bytes :chunks _ :remaining _ :total _)
+              (match (save-byte bytes byte offset line column)
+                ((Result:Err error) (return (Result:Err error)))
+                ((Result:Ok _) (do))))))
+        ((Phase:Size)
+          (match (scan-byte scan
+                            byte
+                            (limits-strict-crlf limits)
+                            (limits-max-field-line limits)
+                            (+ (limits-max-field-line limits) 2)
+                            offset
+                            line
+                            column)
+            ((Result:Err error) (return (Result:Err error)))
+            ((Result:Ok status)
+              (match status
+                ((Line:More) (do))
+                ((Line:End width _)
+                  (let count
+                    (match scan
+                      ((Scan :bytes bytes :width _ :cr _ :lines _ :base base :line row)
+                        (let text (to-string bytes))
+                        (match (chunk-size-of &(substring &text 0 width))
+                          ((Result:Err error)
+                            (return
+                              (Result:Err
+                                (grammar-error error (clone base) (clone row)))))
+                          ((Result:Ok count) count)))))
+                  (match payload
+                    ((Payload :bytes _ :chunks _ :remaining left :total total)
+                      (when (or (> count (limits-max-chunk-size limits))
+                              (> count
+                                 (- (limits-max-body-bytes limits) (clone total))))
+                        (return
+                          (Result:Err
+                            (fault (ParseErrorKind:LimitExceeded)
+                              "the chunk exceeds its configured body or chunk limit"
+                              offset line column))))
+                      (set left count)
+                      (set total (+ (clone total) count))))
+                  (reset-scan scan cursor)
+                  (set phase (if (= count 0) (Phase:Trailers) (Phase:Data))))))))
+        ((Phase:Data)
+          (match payload
+            ((Payload :bytes bytes :chunks _ :remaining left :total _)
+              (match (save-byte bytes byte offset line column)
+                ((Result:Err error) (return (Result:Err error)))
+                ((Result:Ok _) (do)))
+              (set left (- (clone left) 1))
+              (when (= (clone left) 0)
+                (set phase (Phase:End))))))
+        ((Phase:End)
+          (if (= byte 13)
+            (set phase (Phase:LF))
+            (if (and (= byte 10) (not (limits-strict-crlf limits)))
+              (do
+                (finish-chunk payload scan cursor)
+                (set phase (Phase:Size)))
+              (return
+                (Result:Err
+                  (fault (ParseErrorKind:Syntax) "chunk data must be followed by CRLF"
+                    offset line column))))))
+        ((Phase:LF)
+          (if (= byte 10)
+            (do
+              (finish-chunk payload scan cursor)
+              (set phase (Phase:Size)))
+            (return
+              (Result:Err
+                (fault (ParseErrorKind:Syntax) "chunk data CR must be followed by LF"
+                  offset line column)))))
+        ((Phase:Trailers)
+          (match (scan-byte scan byte (limits-strict-crlf limits)
+                   (limits-max-field-line limits) (limits-max-head-bytes limits) offset
+                   line column)
+            ((Result:Err error) (return (Result:Err error)))
+            ((Result:Ok status)
+              (match status
+                ((Line:More) (do))
+                ((Line:End width _)
+                  (when (= width 0)
+                    (let trailers
+                      (match scan
+                        ((Scan :bytes bytes
+                               :width _
+                               :cr _
+                               :lines _
+                               :base base
+                               :line row)
+                          (let text (to-string bytes))
+                          (match (parse-field-lines &text 0 0 limits)
+                            ((Result:Err error)
+                              (return
+                                (Result:Err
+                                  (grammar-error error (clone base) (clone row)))))
+                            ((Result:Ok (Parsed :value fields :consumed _)) fields)))))
+                    (let body
+                      (match payload
+                        ((Payload :bytes _ :chunks chunks :remaining _ :total _)
+                          (Body:Chunked
+                            (ChunkedBody :chunks (clone chunks) :trailers trailers)))))
+                    (return (Result:Ok (Option:Some (materialize head body))))))))))
+        ((Phase:Closed) (panic &"reader: advancing a closed stream")))
+      (Result:Ok (Option:None|)
+
+(fn reset ((reader &mut Reader)) -> unit
+  (match reader
+    ((Reader :method _
+             :limits _
+             :phase phase
+             :cursor cursor
+             :scan scan
+             :payload payload
+             :head head
+             :failure _)
+      (set phase (Phase:Head))
+      (set cursor (Cursor :offset 0 :line 1 :column 1))
+      (reset-scan scan cursor)
+      (match payload
+        ((Payload :bytes bytes :chunks chunks :remaining left :total total)
+          (clear bytes)
+          (set chunks (list))
+          (set left 0)
+          (set total 0)))
+      (set head (Option:None|)
+
+(fn failed ((reader &Reader)) -> (Option Error)
+  (match reader
+    ((Reader :method _
+             :limits _
+             :phase _
+             :cursor _
+             :scan _
+             :payload _
+             :head _
+             :failure error)
+      (clone error|)
+
+(fn closed ((reader &Reader)) -> bool
+  (match reader
+    ((Reader :method _
+             :limits _
+             :phase phase
+             :cursor _
+             :scan _
+             :payload _
+             :head _
+             :failure _)
+      (= (clone phase) (Phase:Closed|)
+
+(fn latch ((reader &mut Reader) (error Error)) -> Error
+  (match reader
+    ((Reader :method _
+             :limits _
+             :phase _
+             :cursor _
+             :scan _
+             :payload _
+             :head _
+             :failure failure)
+      (set failure (Option:Some (clone &error)))))
+  error)
+
+(fn feed ((reader &mut Reader) (input &String) (start i64) (end i64))
+  -> (Result Step Error)
+  (when (or (< start 0) (< end start) (> end (len input)))
+    (return (Result:Err (Error:InvalidInput))))
+  (match (failed reader)
+    ((Option:Some error) (return (Result:Err error)))
+    ((Option:None) (do)))
+  (when (closed reader)
+    (return (Result:Ok (Step :consumed 0 :event (Event:Closed)))))
+  (let mut index start)
+  (while (< index end)
+    (let result (advance reader (byte-at input index)))
+    (set index (+ index 1))
+    (match result
+      ((Result:Err error) (return (Result:Err (latch reader error))))
+      ((Result:Ok value)
+        (match value
+          ((Option:None) (do))
+          ((Option:Some message)
+            (reset reader)
+            (return
+              (Result:Ok
+                (Step :consumed (- index start) :event (Event:Message message)))))))))
+  (Result:Ok (Step :consumed (- end start) :event (Event:Need|)
+
+(fn finish-eof ((reader &mut Reader)) -> (Result Step Error)
+  (match reader
+    ((Reader :method _
+             :limits _
+             :phase phase
+             :cursor cursor
+             :scan _
+             :payload payload
+             :head head
+             :failure _)
+      (match (clone phase)
+        ((Phase:Closed) (Result:Ok (Step :consumed 0 :event (Event:Closed))))
+        ((Phase:Close)
+          (let body
+            (match payload
+              ((Payload :bytes bytes :chunks _ :remaining _ :total _)
+                (Body:CloseDelimited (to-string bytes)))))
+          (set phase (Phase:Closed))
+          (Result:Ok (Step :consumed 0 :event (Event:Message (materialize head body)))))
+        (_
+          (match cursor
+            ((Cursor :offset offset :line line :column column)
+              (if (and (= (clone phase) (Phase:Head)) (= (clone offset) 0))
+                (do
+                  (set phase (Phase:Closed))
+                  (Result:Ok (Step :consumed 0 :event (Event:Closed))))
+                (Result:Err
+                  (Error:Truncated
+                    (error-new (ParseErrorKind:Incomplete)
+                      "the stream closed before the message ended" (clone offset)
+                      (clone line) (clone column|)
+
+(fn eof ((reader &mut Reader)) -> (Result Step Error)
+  (match (failed reader)
+    ((Option:Some error) (return (Result:Err error)))
+    ((Option:None) (do)))
+  (match (finish-eof reader)
+    ((Result:Err error) (Result:Err (latch reader error)))
+    ((Result:Ok step) (Result:Ok step|)

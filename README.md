@@ -1,7 +1,10 @@
 # httplop
 
 HTTP/1.1 message parsing and serialization for
-[Slopium](https://github.com/keepinfov/slopium) 0.15.0 or later.
+[Slopium](https://github.com/keepinfov/slopium). The finite-buffer codec originated
+on 0.15.0; the new incremental reader requires the development toolchain pinned
+by this repository's CI, including bounded `core:bytes` and current-owner field
+reborrows. It is not supported on the old 0.15.0 compiler.
 
 The message syntax is RFC 9112's and the semantics are RFC 9110's. There is no
 network in this package and there will not be one: it reads bytes and writes
@@ -37,6 +40,9 @@ later without this package changing.
 - A serializer with an unchecked and a checked entry point, and a builder that
   refuses a field name or value that could split a header in two.
 - Linear output construction through Slopium's `std:builder`.
+- `httplop:read`: a bounded incremental reader with checked half-open input
+  ranges, persistent framing cursors and explicit EOF. It stops at one message
+  boundary without copying a following pipeline or tunnel into an internal queue.
 
 ## Source and release status
 
@@ -77,36 +83,70 @@ reproducible consumer or published installation recipe.
       0)))
 ```
 
-## Parse from a socket
+## Incremental input
 
-`parse-request` is for a message that is already in a buffer. For a stream, the
-head and the body are separate, which is the whole reason `BodyPlan` exists:
+Use `httplop:read` for fragments supplied by a socket or another byte source.
+It is pure: it owns neither the socket nor a timer and performs no I/O.
 
 ```lisp
-(take httplop:lib Head BodyPlan parse-request-head parse-body head-plan plan-length)
-(take std:prelude Result Option)
+(take httplop:read Reader Event Step Error request response feed eof)
+(take httplop:lib Method limits-default)
 
-;; 1. read until parse-request-head answers
-;; 2. head-plan says how much body follows:
-;;      BodyPlan:NoBody        none
-;;      BodyPlan:Fixed n       exactly n bytes
-;;      BodyPlan:Chunked       until the chunked body ends
-;;      BodyPlan:UntilClose    until the connection closes
-;; 3. call parse-body with the bytes after `consumed`
-;;
-;; The head carries its start line too: `head-request-line` gives the method
-;; and target to route on before the body has arrived, and `head-status-line`
-;; does the same for a response. That is what makes `parse-request-head` and
-;; `parse-body` separable rather than two halves of one call.
-;;
-;; A `ParseErrorKind:Incomplete` is the answer that means "read more and call
-;; again with a larger slice". Every other kind is a real error.
+;; request(&Limits) / response(&Method, &Limits) -> Result Reader Error
+;; feed(&mut Reader, &String, start, end)        -> Result Step Error
+;; eof(&mut Reader)                            -> Result Step Error
 ```
 
-`Parsed.consumed` is the number of bytes the parse used, so a caller holding a
-buffer drops that prefix and keeps the rest — which is what makes pipelined
-requests work, and what `decode-chunked` uses to stop exactly at the end of a
-chunked body and no further.
+`start..end` is checked and half-open. `Step.consumed` is relative to that range,
+not an absolute offset in the supplied string. Advance `start` by that count;
+there is no need to make a substring. `Event:Need` means every byte of the range
+was consumed but more input is required. `Event:Message` contains one complete
+`Message`; any following bytes remain untouched in the caller's string. The
+reader resets for another message with the same request/response context.
+
+The runnable [two-fragment example](examples/main.slp) supplies a request ending
+in `he`, followed by `lloGET /next HTTP/1.1\r\n\r\n`. Its second call returns
+`hello` with `consumed = 3`, and the third call starts at 3 in that same string
+and reads the following request. Expected output is in
+[`examples/read.stdout`](examples/read.stdout); the native and cross gates run
+and compare it, not just type-check it.
+
+A response reader takes the request method explicitly. A `HEAD` response and a
+successful `CONNECT` stop at the head; tunnel bytes belong to the caller.
+Informational responses are separate messages, not silently discarded. Create
+another response reader when the request-method context changes.
+
+Call `eof` when the byte source really closes, not when a nonblocking read would
+block. Only EOF completes `Body:CloseDelimited`; EOF in a partial head, fixed
+body or chunked body returns `Error:Truncated`. EOF between messages returns
+`Event:Closed`. After closure, valid `feed` calls consume zero bytes and return
+`Closed` again. Both `feed` and `eof` can return `Error:Malformed` or `Error:Limit`
+with the existing message-relative byte offset and 1-based line/column cause.
+Stream errors latch: valid later calls retain that failure rather than trying to
+resynchronize. `Error:InvalidInput` distinguishes local bad ranges/limits and does
+not poison a healthy reader.
+
+Start-line, field-line and metadata-section bounds apply while input is still
+partial, before a newline arrives. Fixed-body and chunk declarations are checked
+before their payload; decoded chunk totals and close-delimited bytes obey the
+body limit. Storage retains only bounded in-progress sections and bodies, never
+an unread pipeline queue. Ordinary final snapshots and clones still cost linear
+space and work; this is not a zero-copy API. The scanner visits each wire byte
+once and invokes the shared grammar once per completed metadata section, not per
+fragment. This does not claim that every pre-existing finite-codec grammar path,
+such as folded-field concatenation, has become globally linear.
+
+Transport must keep its original cancellation and absolute deadline across all
+`Need` results. A parsing step does not renew an I/O budget.
+
+### Finite buffers and separate head/body parsing
+
+`parse-request` / `parse-response-for` remain convenient for a complete message.
+`parse-request-head` / `parse-response-head-for` and `parse-body` still expose
+`Parsed.consumed` and `BodyPlan` when the head and body are deliberately separate.
+Their `ParseErrorKind:Incomplete` means the supplied finite buffer ended before
+that section did. Do not repeatedly parse a growing prefix in a streaming loop;
+use the incremental reader above to retain progress instead.
 
 ## Parse a response
 
@@ -181,8 +221,8 @@ to make.
 `serve-request` parses, calls the handler and writes the response. A request
 that cannot be read at all becomes a `400` carrying the parser's reason, because
 a server that drops the connection leaves the client guessing. The handler is an
-ordinary function value — there are no traits in this language — so a real
-server passes its router and a test passes a stub.
+ordinary function value, so a real server passes its router and a test passes
+a stub.
 
 ## Public model
 
@@ -263,3 +303,36 @@ slopium check --frozen
 slopium test --frozen
 slopium test --release --frozen
 ```
+
+## Reader verification
+
+CI checks all 113 package tests and the compiled reader ledger on x86-64 and
+AArch64/QEMU in dev and release. Native checks include ASan/UBSan with leak
+detection and strict Valgrind; cross execution is not called native ARM testing.
+No external network or timing threshold is used by these reader tests.
+
+With the pinned toolchain checked out and built, run one cell locally:
+
+```sh
+export SLOPIUM_ROOT=/path/to/slopium
+export SLOPIC="$SLOPIUM_ROOT/target/debug/slopic"
+python3 scripts/read-check.py --profile dev --strict
+```
+
+`--target aarch64-unknown-linux-gnu` requires QEMU and the GNU cross compiler.
+Missing cross tools are an error, not a successful skip. Without `--strict`,
+missing native Valgrind is explicitly reported as not run. The gate retains
+logs and numerical ledgers under `target/read-check/<target>/<profile>/`.
+
+The C accounting harness calls the real compiled public reader and wraps runtime
+allocation/free, string-byte reads and packed-string snapshots. Growing heads,
+fixed/close bodies, chunk counts and a large unconsumed pipeline are each fed
+whole, seven bytes at a time and one byte at a time. Snapshot counts/bytes are
+exact, including builder work inside the shared framing grammar; read counts
+must not depend on fragmentation. Construction, temporary results, final clones
+and cleanup are included in allocation and peak-memory ceilings; only the
+caller's unchanged input is outside them. Compiled copies that reparse a growing
+prefix or reset the start cursor must fail for their expected assertion/panic,
+not a compile failure or an unrelated crash. Generated assembly loads are not
+instrumented by C-only ASan, which is why exact observations and Valgrind remain
+separate requirements.

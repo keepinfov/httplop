@@ -52,7 +52,7 @@
 (export LineEnd ChunkClose line-end parse-request-head parse-response-head
   parse-response-head-for parse-head parse-body parse-request parse-response
   parse-response-for parse-message decode-chunked make-error reanchor shift-error
-  is-incomplete-error)
+  is-incomplete-error chunk-size-of parse-field-lines)
 
 ; --- Bytes the grammar is written with ---
 
