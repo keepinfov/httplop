@@ -1,0 +1,52 @@
+(take read Reader Event Step request response feed eof)
+(take http:types Method Message Request Response body-length limits-default)
+(take core:option Option)
+(take core:result Result)
+(take core:panic panic)
+(export run)
+
+(fn length ((message &Message)) -> i64
+  (match message
+    ((Message:RequestMessage request)
+      (match request
+        ((Request :line _ :fields _ :body body) (body-length body))))
+    ((Message:ResponseMessage response)
+      (match response
+        ((Response :line _ :fields _ :body body) (body-length body|)
+
+; Pack both observations so the native oracle verifies the boundary and payload.
+(fn observed ((message Message) (used i64)) -> i64
+  (+ (* used 4294967296) (length &message)))
+
+(fn run ((raw &String) (stride i64) (mode i64) (start i64)) -> i64
+  (let mut reader
+    (match (if (= mode 1)
+             (response &(Method:Get) &(limits-default))
+             (request &(limits-default)))
+      ((Result:Ok value) value)
+      ((Result:Err _)
+        (panic &"cost reader setup")
+        (loop
+          (do)))))
+  (let mut index start)
+  (while (< index (len raw))
+    (let end (if (< (+ index stride) (len raw)) (+ index stride) (len raw)))
+    (match (feed &mut reader raw index end)
+      ((Result:Err _) (panic &"cost reader feed"))
+      ((Result:Ok (Step :consumed used :event event))
+        (set index (+ index used))
+        (match event
+          ((Event:Message value) (return (observed value (- index start))))
+          ((Event:Need)
+            (when (!= index end)
+              (panic &"cost reader stalled")))
+          ((Event:Closed) (panic &"cost reader closed early"))))))
+  (match (eof &mut reader)
+    ((Result:Ok (Step :consumed used :event (Event:Message value)))
+      (when (!= used 0)
+        (panic &"cost EOF consumed bytes"))
+      (observed value (- index start)))
+    (_
+      (panic &"cost reader EOF")
+      (loop
+        (do|)

@@ -1,0 +1,33 @@
+(take httplop:read Event Step request feed)
+(take httplop:lib Message limits-default request-body body-text)
+(take core:result Result)
+(take std:io println)
+
+(fn main () -> i64
+  (let mut reader
+    (match (request &(limits-default))
+      ((Result:Ok value) value)
+      ((Result:Err _) (return 1))))
+  (let first "POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhe")
+  (match (feed &mut reader &first 0 (len &first))
+    ((Result:Ok (Step :consumed used :event (Event:Need)))
+      (when (!= used (len &first))
+        (return 2)))
+    (_ (return 2)))
+  (let last "lloGET /next HTTP/1.1\r\n\r\n")
+  (let used
+    (match (feed &mut reader &last 0 (len &last))
+      ((Result:Ok
+         (Step :consumed used :event (Event:Message (Message:RequestMessage value))))
+        (println &(body-text &(request-body &value)))
+        used)
+      (_ (return 3))))
+  (when (!= used 3)
+    (return 4))
+  (match (feed &mut reader &last used (len &last))
+    ((Result:Ok (Step :consumed count :event (Event:Message _)))
+      (when (!= count (- (len &last) used))
+        (return 5))
+      (println &"next request kept"))
+    (_ (return 5)))
+  0)

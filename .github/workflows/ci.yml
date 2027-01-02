@@ -1,0 +1,58 @@
+name: reader
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  reader:
+    name: reader-${{ matrix.target }}-${{ matrix.profile }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
+        profile: [dev, release]
+    env:
+      READER_TARGET: ${{ matrix.target }}
+      READER_PROFILE: ${{ matrix.profile }}
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+      # Reviewed source identity, never an ambient installed toolchain or tag.
+      - uses: actions/checkout@v4
+        with:
+          repository: keepinfov/slopium
+          ref: 5e53fb05b7750a4717596143a66ccf8beffcdde4
+          path: target/toolchain
+      - uses: cachix/install-nix-action@v31
+      - name: check package, public reader cost and compiled controls
+        run: |
+          export SLOPIUM_ROOT="$PWD/target/toolchain"
+          export SLOPIC="$SLOPIUM_ROOT/target/debug/slopic"
+          nix develop "path:$SLOPIUM_ROOT" --command bash -euo pipefail -c '
+            cargo build --locked --manifest-path "$SLOPIUM_ROOT/Cargo.toml" -p slopic -p slopium
+            "$SLOPIUM_ROOT/target/debug/slopium" fmt --check
+            python3 scripts/read-check.py --target "$READER_TARGET" --profile "$READER_PROFILE" --strict
+          '
+      - name: retain reader failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader-${{ matrix.target }}-${{ matrix.profile }}-logs
+          path: |
+            target/read-check/**/*.log
+            target/read-check/**/*.csv
+            target/read-check/**/*.json
+            target/read-check/**/*.stdout
+          if-no-files-found: ignore
+          retention-days: 7
